@@ -52,6 +52,8 @@ mach_port_t g_masterPort, g_powerManagementPort;
 
 static void discoverAllDevices();
 
+extern "C" kern_return_t __darling_set_io_master_port(mach_port_t port); // x86Sim, libsystem_kernel
+
 int main(int argc, const char** argv)
 {
 	mach_port_t bs;
@@ -79,6 +81,14 @@ int main(int argc, const char** argv)
 	{
 		os_log_error(OS_LOG_DEFAULT, "%d bootstrap_check_in(%s) failed with error %d", getpid(), SERVICE_NAME, ret);
 		return 1;
+	}
+
+	// x86Sim: also be the host's IO master port (host_get_io_master), which IOKit in
+	// iOS simulator processes uses instead of looking up org.darlinghq.iokitd
+	{
+		kern_return_t kr = __darling_set_io_master_port(g_masterPort);
+		if (kr != KERN_SUCCESS)
+			os_log_error(OS_LOG_DEFAULT, "setting the host IO master port failed: %d", kr);
 	}
 
 	// Build IOKit registry here

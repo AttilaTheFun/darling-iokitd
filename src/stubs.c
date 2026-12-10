@@ -1,7 +1,7 @@
 #include "iokitmigServer.h"
 #include <os/log.h>
 
-#define STUB() os_log(OS_LOG_DEFAULT, "%d STUB called: %s", getpid(), __FUNCTION__); printf("STUB called: %s\n", __FUNCTION__)
+#define STUB() os_log(OS_LOG_DEFAULT, "%d STUB called: %s", getpid(), __FUNCTION__); fprintf(stderr, "iokitd: stub %s\n", __FUNCTION__)
 
 kern_return_t is_io_registry_entry_get_property
 (
@@ -33,7 +33,7 @@ kern_return_t is_io_registry_iterator_exit_entry
     return KERN_NOT_SUPPORTED;
 }
 
-kern_return_t is_io_connect_get_service
+kern_return_t unused_is_io_connect_get_service
 (
 	mach_port_t connection,
 	mach_port_t *service
@@ -113,7 +113,7 @@ kern_return_t is_io_service_get_busy_state
     return KERN_NOT_SUPPORTED;
 }
 
-kern_return_t is_io_service_wait_quiet
+kern_return_t unused_is_io_service_wait_quiet
 (
 	mach_port_t service,
 	mach_timespec_t wait_time
@@ -387,7 +387,7 @@ kern_return_t is_io_service_add_notification_ool
     return KERN_NOT_SUPPORTED;
 }
 
-kern_return_t is_io_object_get_superclass
+kern_return_t unused_is_io_object_get_superclass
 (
 	mach_port_t master_port,
 	io_name_t obj_name,
@@ -435,7 +435,7 @@ kern_return_t is_io_connect_unmap_memory_from_task
     return KERN_NOT_SUPPORTED;
 }
 
-kern_return_t is_io_connect_set_notification_port_64
+kern_return_t unused_is_io_connect_set_notification_port_64
 (
 	mach_port_t connection,
 	uint32_t notification_type,

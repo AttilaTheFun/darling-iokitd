@@ -1,3 +1,6 @@
+#include "iokitd.h"
+#include <unistd.h>
+#include <fcntl.h>
 // Extracted and modified for Darling by Lubos Dolezel
 /*
  * Copyright (c) 1998-2019 Apple Inc. All rights reserved.
@@ -453,6 +456,13 @@ connect_method
 	bzero(&scalar_output[0], *scalar_outputCnt * sizeof(scalar_output[0]));
 	args.structureOutput = inband_output;
 	args.structureOutputSize = *inband_outputCnt;
+	void* outOfLine = NULL; // an answer out of line
+	if (ool_output && ool_output_size && *ool_output_size > sizeof(io_struct_inband_t) && *ool_output_size <= (64u << 20)
+		&& (outOfLine = calloc(1, *ool_output_size)))
+	{
+		args.structureOutput = outOfLine;
+		args.structureOutputSize = (uint32_t) *ool_output_size;
+	}
 
 	if (ool_output && ool_output_size) {
 		/*outputMD = IOMemoryDescriptor::withAddressRange(ool_output, *ool_output_size,
@@ -471,6 +481,31 @@ connect_method
 	*scalar_outputCnt = args.scalarOutputCount;
 	*inband_outputCnt = args.structureOutputSize;
 	*ool_output_size  = args.structureOutputDescriptorSize;
+	if (outOfLine)
+	{
+		uint32_t written = ret == kIOReturnSuccess ? args.structureOutputSize : 0;
+		*inband_outputCnt = 0;
+		*ool_output_size = 0;
+		if (written)
+		{
+			char path[64];
+			snprintf(path, sizeof(path), "/proc/%d/mem", (int) g_iokitCurrentCallerPID);
+			int memory = open(path, O_WRONLY);
+			ssize_t put = memory >= 0 ? pwrite(memory, outOfLine, written, (off_t) ool_output) : -1;
+			if (memory >= 0)
+				close(memory);
+			if (put == (ssize_t) written)
+				*ool_output_size = written;
+			else
+			{
+				if (getenv("IOKITD_TRACE"))
+					fprintf(stderr, "iokitd: an answer of %u bytes out of line did not reach process %d at 0x%llx\n", written, (int) g_iokitCurrentCallerPID,
+						(unsigned long long) ool_output);
+				ret = kIOReturnVMError;
+			}
+		}
+		free(outOfLine);
+	}
 
 	/*if (inputMD) {
 		inputMD->release();

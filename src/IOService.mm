@@ -155,6 +155,8 @@ kern_return_t is_io_service_open_extended
 
 	IOUserClient* client = nullptr;
 	*result = s->newUserClient(connect_type, &client);
+	if (getenv("IOKITD_TRACE"))
+		fprintf(stderr, "iokitd: open %s type %u = 0x%x\n", s->className(), connect_type, *result);
 
 	if (*result == kIOReturnSuccess && client)
 	{

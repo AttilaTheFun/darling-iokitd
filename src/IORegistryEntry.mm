@@ -287,7 +287,7 @@ kern_return_t is_io_registry_entry_create_iterator
 	if (!e)
 		return kIOReturnBadArgument;
 
-	*iterator = ioRegistryCreateIterator(e, plane, options, true, true);
+	*iterator = ioRegistryCreateIterator(e, plane, options, true, !(options & kIORegistryIterateParents));
 	return kIOReturnSuccess;
 }
 

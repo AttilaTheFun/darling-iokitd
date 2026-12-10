@@ -76,6 +76,7 @@ set(iokitd_sources
 	src/HostPowerInhibit.c
 	src/LogindSleep.c
 	src/IOSurfaceRoot.mm
+	src/AppleServices.mm
 	src/IOSurface.mm
 	src/IOUserClient.mm
 	src/IOInterestNotification.mm

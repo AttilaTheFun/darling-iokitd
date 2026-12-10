@@ -51,8 +51,15 @@ static const char* SERVICE_NAME = "org.darlinghq.iokitd";
 mach_port_t g_masterPort, g_powerManagementPort;
 
 static void discoverAllDevices();
+void registerAppleServices(ServiceRegistry* registry);
 
 extern "C" kern_return_t __darling_set_io_master_port(mach_port_t port); // x86Sim, libsystem_kernel
+
+// a port of its own, where launchd has none for it (a launchd that is not Darling's)
+static kern_return_t own_port(mach_port_t* port)
+{
+	return mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, port);
+}
 
 int main(int argc, const char** argv)
 {
@@ -60,6 +67,8 @@ int main(int argc, const char** argv)
 	kern_return_t ret;
 
 	ret = bootstrap_check_in(bootstrap_port, SERVICE_NAME, &g_masterPort);
+	if (ret != KERN_SUCCESS)
+		ret = own_port(&g_masterPort);
 
 	if (ret != KERN_SUCCESS)
 	{
@@ -76,6 +85,8 @@ int main(int argc, const char** argv)
 		os_log_error(OS_LOG_DEFAULT, "%d registering the IO main port failed with error %d", getpid(), ret);
 
 	ret = bootstrap_check_in(bootstrap_port, kIOPMServerBootstrapName, &g_powerManagementPort);
+	if (ret != KERN_SUCCESS)
+		ret = own_port(&g_powerManagementPort);
 
 	if (ret != KERN_SUCCESS)
 	{
@@ -152,6 +163,6 @@ static void discoverAllDevices()
 	IODisplayConnectX11::discoverDevices(registry, drmDisplays == 0);
 	IOHostGPU::registerSelf(registry);
 	IOBlockStorageDriver::registerSelf(registry);
-	IOSurfaceRoot::registerSelf(registry);
 	IOPMrootDomain::registerSelf(registry);
+	registerAppleServices(registry);
 }

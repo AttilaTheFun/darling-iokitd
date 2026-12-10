@@ -1,7 +1,7 @@
 #include "powermanagementServer.h"
 #include <os/log.h>
 
-#define STUB() os_log(OS_LOG_DEFAULT, "%d STUB called: %s", getpid(), __FUNCTION__); printf("STUB called: %s\n", __FUNCTION__)
+#define STUB() os_log(OS_LOG_DEFAULT, "%d STUB called: %s", getpid(), __FUNCTION__); fprintf(stderr, "iokitd: stub %s\n", __FUNCTION__)
 
 /* Routine io_pm_get_value_int */
 

@@ -53,6 +53,8 @@ std::vector<IOObject*> ServiceRegistry::matchingServices(NSDictionary* criteria)
 		if ((*it)->matches(criteria))
 			matching.push_back(*it);
 	}
+	if (getenv("IOKITD_TRACE"))
+		fprintf(stderr, "iokitd: %zu match %s\n", matching.size(), [[[criteria description] stringByReplacingOccurrencesOfString: @"\n" withString: @" "] UTF8String]);
 
 	return matching;
 }

@@ -2698,6 +2698,13 @@ private:
 				inPass = inCompute = false;
 				const uint8_t* a = stream + at + 8;
 				auto texture = [&](uint32_t reference) -> uint64_t { return reference && m_hostTextures.count(reference) ? m_hostBase | kHostTexture | reference : 0; };
+				if (getenv("IOKITD_TRACE_BLITS"))
+				{
+					fprintf(stderr, "iokitd: blit command 0x%x, %u bytes:", command, (unsigned) size);
+					for (size_t i = 0; i + 4 <= size - 8; i += 4)
+						fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", *(const uint32_t*) (a + i));
+					fprintf(stderr, "\n");
+				}
 				if (command == 0x12f && size - 8 >= 88)
 				{
 					// copyFromTexture:...toTexture:...: the two textures, the source's origin and the size (three

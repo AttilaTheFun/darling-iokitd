@@ -676,8 +676,15 @@ public:
 		else if (selector == 4 && arguments->scalarOutputCount >= 1)
 			arguments->scalarOutput[0] = ++swaps;
 		else if (selector == 83 && arguments->scalarOutputCount >= 1)
-			// the display's own surface, as a "port": WindowServer hands the number to IOSurfaceRoot's lookup (34)
+		{
+			// the display's own surface, as a "port": WindowServer hands the number to IOSurfaceRoot's lookup (34).
+			// Before WindowServer's first swap there is none, as on a virtual Mac, whose firmware draws no boot
+			// screen: taken for one, WindowServer gave Installer Progress a boot window and the login's front app was
+			// never let go of (loginwindow kept the front: every app after login stayed inactive).
+			if (swaps == 0 && !getenv("IOKITD_BOOT_WINDOW"))
+				return kIOReturnNotFound;
 			arguments->scalarOutput[0] = kAppleSurfacePortBase | displaySurface()->id;
+		}
 		else if (selector == 7 && arguments->scalarOutputCount >= 1)
 			arguments->scalarOutput[0] = 0x11; // GetID, as a virtual Mac's display answers
 		else if (selector == 28 && arguments->scalarOutputCount >= 1)

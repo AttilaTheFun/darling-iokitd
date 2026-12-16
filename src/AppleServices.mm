@@ -172,10 +172,18 @@ struct AppleSurface
 	uint64_t fdSize[3];
 	void* pixels;
 	// (a surface of several planes, a video frame's or a picture's being decoded: each plane's size in elements,
-	// where it starts in the surface's memory, its bytes a row and an element)
-	struct Plane { uint64_t width, height, offset, bytesPerRow, size; uint32_t bytesPerElement; };
+	// where it starts in the surface's memory (its base and its offset, both as the creator asked), its bytes a row
+	// and an element, and its components: how many, and each one's bits, name and range, as the creator gave them)
+	struct Plane
+	{
+		uint64_t width, height, base, offset, bytesPerRow, size;
+		uint32_t bytesPerElement, components;
+		uint8_t bitDepths[8], names[8], ranges[8];
+	};
 	uint32_t planeCount;
 	Plane planes[4];
+	uint32_t subsampling;         // (IOSurfaceSubsampling: 3 for 4:2:0, as the creator gave it)
+	uint32_t requestedBytesPerRow; // (the whole surface's, as the creator asked: what the record says, see below)
 	void* shared; // the first shared region, mapped here
 	// what programs have set on it (IOSurfaceSetValue and the like), as they sent it, and the same serialized for
 	// whoever asks; in the shared region: +0x20 a seed that moves with every change, +0x28 the serialized size
@@ -253,28 +261,38 @@ static void appleSurfaceRecord(const AppleSurface* surface, void* out, size_t si
 	q[4] = surface->size;
 	q[5] = surface->width;
 	q[6] = surface->height;
-	q[7] = surface->bytesPerRow;
+	q[7] = surface->requestedBytesPerRow ? surface->requestedBytesPerRow : surface->bytesPerRow;
 	q[9] = surface->format;
 	q[10] = surface->size;
 	q[12] = 0x1010000 | surface->bytesPerElement;
 	q[15] = 0x100000000000042ull;
-	// (the planes: how many at +0x58, then 0x98 bytes each from +0x88: width, height, a word, the offset, the bytes
-	// a row, a word, and the bytes an element with the element's width and height, as the surface's own at +0x60.
-	// Read from IOSurface's own accessors (IOSurfaceClientGetBaseAddressOfPlane and the like), which look at its
-	// copy of the record 0x70 bytes further on. Without them a decoder that works through a two-plane surface,
-	// CMPhoto's for a JPEG, had no second plane, and the picture it made was empty: the wallpaper's.)
+	*(uint32_t*) ((uint8_t*) out + 0x6c) = surface->subsampling;
+	// (the planes: how many at +0x58, then 0x98 bytes each from +0x88: width, height, the base, the offset, the
+	// bytes a row, the size, the bytes an element with the element's width and height (as the surface's own at
+	// +0x60), how many components, and a byte each for the components' bits (+0x38), names (+0x40) and ranges
+	// (+0x48), as a Mac's kernel answers a 4:2:0 surface of CoreVideo's. Read from IOSurface's own accessors
+	// (IOSurfaceClientGetBaseAddressOfPlane and the like), which look at its copy of the record 0x70 bytes further
+	// on. Without them a decoder that works through a two-plane surface, CMPhoto's for a JPEG, had no second
+	// plane, and the picture it made was empty: the wallpaper's. Without the base, CoreImage wrote every plane of a
+	// 4:2:0 surface from the surface's first byte, luma and chroma over each other, and Vision's text and barcode
+	// requests, which look at such a surface, found nothing.)
 	if (surface->planeCount && size >= 0x88 + surface->planeCount * 0x98)
 	{
 		*(uint32_t*) ((uint8_t*) out + 0x58) = surface->planeCount;
 		for (uint32_t i = 0; i < surface->planeCount; i++)
 		{
 			uint64_t* plane = (uint64_t*) ((uint8_t*) out + 0x88 + i * 0x98);
-			plane[0] = surface->planes[i].width;
-			plane[1] = surface->planes[i].height;
-			plane[3] = surface->planes[i].offset;
-			plane[4] = surface->planes[i].bytesPerRow;
-			plane[5] = surface->planes[i].size;
-			plane[6] = 0x1010000 | surface->planes[i].bytesPerElement;
+			const AppleSurface::Plane& from = surface->planes[i];
+			plane[0] = from.width;
+			plane[1] = from.height;
+			plane[2] = from.base;
+			plane[3] = from.offset;
+			plane[4] = from.bytesPerRow;
+			plane[5] = from.size;
+			plane[6] = 0x1010000 | from.bytesPerElement | (uint64_t) from.components << 32;
+			memcpy(&plane[7], from.bitDepths, 8);
+			memcpy(&plane[8], from.names, 8);
+			memcpy(&plane[9], from.ranges, 8);
 		}
 	}
 }
@@ -431,10 +449,26 @@ public:
 					to.width = [plane[@"IOSurfacePlaneWidth"] unsignedLongLongValue];
 					to.height = [plane[@"IOSurfacePlaneHeight"] unsignedLongLongValue];
 					to.offset = [plane[@"IOSurfacePlaneOffset"] unsignedLongLongValue];
+					to.base = plane[@"IOSurfacePlaneBase"] ? [plane[@"IOSurfacePlaneBase"] unsignedLongLongValue] : to.offset;
 					to.bytesPerRow = [plane[@"IOSurfacePlaneBytesPerRow"] unsignedLongLongValue];
 					to.size = [plane[@"IOSurfacePlaneSize"] unsignedLongLongValue];
 					to.bytesPerElement = [plane[@"IOSurfacePlaneBytesPerElement"] unsignedIntValue];
+					NSArray* bitDepths = plane[@"IOSurfacePlaneComponentBitDepths"];
+					NSArray* names = plane[@"IOSurfacePlaneComponentNames"];
+					NSArray* ranges = plane[@"IOSurfacePlaneComponentRanges"];
+					if ([bitDepths isKindOfClass: [NSArray class]])
+						to.components = (uint32_t) MIN(bitDepths.count, (NSUInteger) 8);
+					for (uint32_t c = 0; c < to.components; c++)
+					{
+						to.bitDepths[c] = [bitDepths[c] unsignedCharValue];
+						if ([names isKindOfClass: [NSArray class]] && c < names.count)
+							to.names[c] = [names[c] unsignedCharValue];
+						if ([ranges isKindOfClass: [NSArray class]] && c < ranges.count)
+							to.ranges[c] = [ranges[c] unsignedCharValue];
+					}
 				}
+			surface->subsampling = [d[@"IOSurfaceSubsampling"] unsignedIntValue];
+			surface->requestedBytesPerRow = [d[@"IOSurfaceBytesPerRow"] unsignedIntValue];
 			if (d[@"IOSurfacePixelSizeCastingAllowed"] && ![d[@"IOSurfacePixelSizeCastingAllowed"] boolValue] && surface->shared)
 				((uint8_t*) surface->shared)[0x2c] = 0;
 			if (surface->planeCount)

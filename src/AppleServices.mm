@@ -1012,7 +1012,16 @@ public:
 				if (kind == 1 || kind == 13)
 					m_buffers[reference] = number;
 				else if (kind == 6 && arguments->structureInputSize >= 0x7c + 39)
+				{
+					if (getenv("IOKITD_TRACE_PLANES"))
+					{
+						fprintf(stderr, "iokitd: surface texture request (%u bytes):", (unsigned) arguments->structureInputSize);
+						for (size_t i = 0; i < arguments->structureInputSize; i += 4)
+							fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", *(const uint32_t*) (asked + i));
+						fprintf(stderr, "\n");
+					}
 					hostSurfaceTexture(reference, *(const uint32_t*) (asked + 0x38), asked + 0x7c);
+				}
 				if (kind == 3)
 				{
 					// (a texture of several planes: SwiftUI's renderer's, of Apple's 10-bit format with alpha in a

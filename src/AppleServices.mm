@@ -2689,8 +2689,7 @@ private:
 			{
 				// A blit encoder's commands (copies between textures and buffers, mipmaps, fills): another encoder,
 				// so the pass before it is over (left in a render pass, the small records that go with them were
-				// read as draws, of primitives no Metal has). Copies from a texture and mipmaps are done at the
-				// host; copies from a buffer and fills are not yet.
+				// read as draws, of primitives no Metal has). Copies, fills and mipmaps are done at the host.
 				if (inPass)
 					commands.command(vkmtl::kRenderEnd, nullptr, 0), count++;
 				if (inCompute)
@@ -2741,6 +2740,51 @@ private:
 					}
 					else if (getenv("IOKITD_TRACE"))
 						fprintf(stderr, "iokitd: GPU copy from texture %u to buffer %u: not both at the host\n", *(const uint32_t*) a, *(const uint32_t*) (a + 4));
+				}
+				else if (command == 0x12c && size - 8 >= 84)
+				{
+					// copyFromBuffer:...toTexture:...: the buffer, the texture, where in the buffer, its bytes a row
+					// and an image, the size and the texture's origin (three 64-bit numbers each), then the slice and
+					// the level (16 bits each). Not done, a program's upload of a picture through a buffer, as
+					// apps and Apple's own frameworks make, left the texture as it was.
+					uint64_t source = hostBufferFor(*(const uint32_t*) a), destination = texture(*(const uint32_t*) (a + 4));
+					const uint16_t* places = (const uint16_t*) (a + 80);
+					if (source && destination)
+					{
+						hostUpload(*(const uint32_t*) (a + 4));
+						hostDrawnInto(*(const uint32_t*) (a + 4));
+						vkmtl::Writer copy;
+						copy.u64(source).put(a + 8, 24).put(a + 32, 24);
+						copy.u64(destination).u32(places[0]).u32(places[1]).put(a + 56, 24);
+						commands.command(vkmtl::kBlitBufferToTexture, copy.bytes.data(), (uint32_t) copy.bytes.size());
+						count++;
+					}
+					else if (getenv("IOKITD_TRACE"))
+						fprintf(stderr, "iokitd: GPU copy from buffer %u to texture %u: not both at the host\n", *(const uint32_t*) a, *(const uint32_t*) (a + 4));
+				}
+				else if (command == 0x12d && size - 8 >= 32)
+				{
+					// copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:: the two buffers, then the three numbers
+					uint64_t source = hostBufferFor(*(const uint32_t*) a), destination = hostBufferFor(*(const uint32_t*) (a + 4));
+					if (source && destination)
+					{
+						vkmtl::Writer copy;
+						copy.u64(source).put(a + 8, 8).u64(destination).put(a + 16, 16);
+						commands.command(vkmtl::kBlitBufferToBuffer, copy.bytes.data(), (uint32_t) copy.bytes.size());
+						count++;
+					}
+				}
+				else if (command == 0x132 && size - 8 >= 24)
+				{
+					// fillBuffer:range:value:: the buffer, the range's start and length (64 bits each, from +4), the value
+					uint64_t of = hostBufferFor(*(const uint32_t*) a);
+					if (of)
+					{
+						vkmtl::Writer fill;
+						fill.u64(of).put(a + 4, 16).put(a + 20, 4);
+						commands.command(vkmtl::kBlitFill, fill.bytes.data(), (uint32_t) fill.bytes.size());
+						count++;
+					}
 				}
 				else if (command == 0x133 && size - 8 >= 4)
 				{

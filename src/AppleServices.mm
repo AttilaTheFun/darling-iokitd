@@ -1012,16 +1012,8 @@ public:
 				if (kind == 1 || kind == 13)
 					m_buffers[reference] = number;
 				else if (kind == 6 && arguments->structureInputSize >= 0x7c + 39)
-				{
-					if (getenv("IOKITD_TRACE_PLANES"))
-					{
-						fprintf(stderr, "iokitd: surface texture request (%u bytes):", (unsigned) arguments->structureInputSize);
-						for (size_t i = 0; i < arguments->structureInputSize; i += 4)
-							fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", *(const uint32_t*) (asked + i));
-						fprintf(stderr, "\n");
-					}
-					hostSurfaceTexture(reference, *(const uint32_t*) (asked + 0x38), asked + 0x7c);
-				}
+					// (the surface's plane right after its ID: newTextureWithDescriptor:iosurface:plane:'s)
+					hostSurfaceTexture(reference, *(const uint32_t*) (asked + 0x38), *(const uint32_t*) (asked + 0x3c), asked + 0x7c);
 				if (kind == 3)
 				{
 					// (a texture of several planes: SwiftUI's renderer's, of Apple's 10-bit format with alpha in a
@@ -1993,7 +1985,7 @@ private:
 	}
 
 	// A texture that is an IOSurface: the surface's memory is a buffer of the host's, the texture one over it
-	void hostSurfaceTexture(uint32_t reference, uint32_t surfaceID, const uint8_t* packed)
+	void hostSurfaceTexture(uint32_t reference, uint32_t surfaceID, uint32_t plane, const uint8_t* packed)
 	{
 		MetalHost* to = host();
 		auto found = gAppleSurfaces.find(surfaceID);
@@ -2007,8 +1999,10 @@ private:
 		if (!m_hostSurfaces.count(surfaceID))
 		{
 			// (as long as its rows are, not the pages they are rounded up to: the host takes a surface's buffer for
-			// exactly its picture)
+			// exactly its picture; a surface of planes, to the end of its last)
 			uint64_t length = (uint64_t) surface->bytesPerRow * surface->height;
+			for (uint32_t i = 0; i < surface->planeCount; i++)
+				length = std::max(length, surface->planes[i].offset + surface->planes[i].bytesPerRow * surface->planes[i].height);
 			if (length == 0 || length > surface->fdSize[0])
 				length = surface->fdSize[0];
 			vkmtl::Writer buffer;
@@ -2025,7 +2019,12 @@ private:
 		vkmtl::TextureDescription d = described(packed);
 		vkmtl::Writer made;
 		made.u64(m_hostBase | kHostTexture | reference).u64(m_hostBase | kHostSurface | surfaceID).put(&d, sizeof(d));
-		made.u64(0).u64(surface->bytesPerRow).u32(1).u32(0);
+		// (a texture over one plane of several starts where the plane does, with the plane's rows: over a 4:2:0
+		// surface, the luma's R8 texture and the chromas' RG8 one were both made from the surface's first byte with
+		// its first plane's rows, and CoreImage's every render into such a surface, Vision's way to read text and
+		// barcodes, wrote luma and chroma over each other there)
+		const bool ofPlane = plane < surface->planeCount && surface->planeCount > 1;
+		made.u64(ofPlane ? surface->planes[plane].offset : 0).u64(ofPlane ? surface->planes[plane].bytesPerRow : surface->bytesPerRow).u32(1).u32(0);
 		std::vector<uint8_t> answer;
 		bool taken = to->call(vkmtl::kTextureNewOverBuffer, made.bytes, &answer) && answer.size() >= 4 && *(const int32_t*) answer.data() == 0;
 		if (taken)

@@ -9,8 +9,12 @@
 #include "ServiceRegistry.h"
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/hidsystem/IOHIDShared.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <dispatch/dispatch.h>
+#include <os/log.h>
 #include <unistd.h>
 #include <time.h>
 #include <cstring>
@@ -89,6 +93,7 @@ public:
 			void* memory = mmap(nullptr, m_memorySize, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, 0);
 			if (memory == MAP_FAILED)
 				return kIOReturnNoMemory;
+			m_memory = memory;
 			if (m_initMemory)
 				m_initMemory(memory, m_memorySize);
 		}
@@ -103,6 +108,17 @@ private:
 	size_t m_memorySize;
 	void (*m_initMemory)(void*, size_t);
 	int m_fd = -1;
+	void* m_memory = nullptr;
+
+public:
+	// juicebox: the connection's memory goes with it (each one a file and a mapping, kept for good before)
+	~AppleUserClient() override
+	{
+		if (m_memory)
+			munmap(m_memory, m_memorySize);
+		if (m_fd >= 0)
+			close(m_fd);
+	}
 };
 
 class AppleService : public IOService
@@ -189,9 +205,136 @@ struct AppleSurface
 	// whoever asks; in the shared region: +0x20 a seed that moves with every change, +0x28 the serialized size
 	CFMutableDictionaryRef values;
 	CFDataRef serialized;
+	// juicebox: who holds it, as a kernel counts. Each connection that made the surface or looked it up holds it (once,
+	// however often it looked it up) until it lets it go (trap 4, or selector 1) or goes away; and each Mach port made for it
+	// (IOSurfaceCreateMachPort, selector 35) holds it while the port has a send right anywhere. Such a port is a
+	// fileport of one end of a socket pair whose other end iokitd keeps: darlingserver closes a fileport's file when
+	// its last send right goes (fileport_notify), so the last copy of that end closing is the port's no-senders, and
+	// iokitd reads it as the end of its own end. A surface neither held nor named by a port is freed. iokitd's own
+	// (the display's) are pinned.
+	uint32_t holds;
+	uint32_t ports;
+	bool pinned;
+	uint64_t epoch;
 };
 
 static std::map<uint32_t, AppleSurface*> gAppleSurfaces;
+static uint32_t gAppleSurfaceNextID = 1; // (the next ID a surface gets: one below it and not kept was freed)
+
+// Its files and mappings closed, its values released, and it is forgotten.
+static void appleSurfaceFree(AppleSurface* surface)
+{
+	for (int i = 0; i < 3; i++)
+		if (surface->fd[i] >= 0)
+			close(surface->fd[i]);
+	if (surface->pixels)
+		munmap(surface->pixels, surface->size);
+	if (surface->shared)
+		munmap(surface->shared, 0x4000);
+	if (surface->values)
+		CFRelease(surface->values);
+	if (surface->serialized)
+		CFRelease(surface->serialized);
+	if (getenv("IOKITD_TRACE"))
+		fprintf(stderr, "iokitd: surface %u freed\n", surface->id);
+	gAppleSurfaces.erase(surface->id);
+	delete surface;
+}
+
+static void appleSurfaceHold(AppleSurface* surface)
+{
+	surface->holds++;
+	surface->epoch++;
+}
+
+// A surface neither held nor named by a port is freed, after the call that let it go has answered (on the main queue,
+// as every call to iokitd is).
+static void appleSurfaceMaybeFree(uint32_t id)
+{
+	auto found = gAppleSurfaces.find(id);
+	if (found == gAppleSurfaces.end() || found->second->holds || found->second->ports || found->second->pinned)
+		return;
+	uint64_t epoch = ++found->second->epoch;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		auto still = gAppleSurfaces.find(id);
+		if (still != gAppleSurfaces.end() && !still->second->holds && !still->second->ports && !still->second->pinned && still->second->epoch == epoch)
+			appleSurfaceFree(still->second);
+	});
+}
+
+static void appleSurfaceUnhold(uint32_t id)
+{
+	auto found = gAppleSurfaces.find(id);
+	if (found == gAppleSurfaces.end())
+		return;
+	if (found->second->holds)
+		found->second->holds--;
+	appleSurfaceMaybeFree(id);
+}
+
+// A port for the surface: one end of a socket pair, the surface's name in its queue (applehost reads it with
+// MSG_PEEK, surface_of_port), handed out as a fileport; iokitd keeps the other end and watches for its end.
+static int appleSurfacePortFile(AppleSurface* surface)
+{
+	int pair[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+		return -1;
+	fcntl(pair[0], F_SETFD, FD_CLOEXEC);
+	fcntl(pair[1], F_SETFD, FD_CLOEXEC);
+	uint64_t words[2] = { 0x41535246504f5254ull /* "ASRFPORT" */, surface->id };
+	if (write(pair[0], words, sizeof(words)) != sizeof(words))
+	{
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
+	}
+	uint32_t id = surface->id;
+	surface->ports++;
+	surface->epoch++;
+	int kept = pair[0];
+	dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, kept, 0, dispatch_get_main_queue());
+	fcntl(kept, F_SETFL, fcntl(kept, F_GETFL) | O_NONBLOCK); // (a spurious wakeup must not block the main queue)
+	dispatch_source_set_event_handler(source, ^{
+		char byte;
+		ssize_t got = read(kept, &byte, 1);
+		if (got > 0)
+			return; // (nothing is written that way; whatever it is, not the end)
+		if (got < 0 && (errno == EINTR || errno == EAGAIN))
+			return; // (no end: an interrupted or spurious wakeup)
+		// The end: 0, or ECONNRESET, which is how Linux ends a Unix socket whose peer closed with data unread (the
+		// surface's name is still in the other end's queue when its last copy closes). Any other error is logged and
+		// taken as the end too, so that the surface isn't held for good by a socket that can't be read.
+		if (got < 0 && errno != ECONNRESET)
+			os_log_error(OS_LOG_DEFAULT, "iokitd: surface %u: a port's socket answered %d (%s); taken as the port's end", id, errno, strerror(errno));
+		dispatch_source_cancel(source);
+	});
+	dispatch_source_set_cancel_handler(source, ^{
+		close(kept);
+		auto found = gAppleSurfaces.find(id);
+		if (found != gAppleSurfaces.end() && found->second->ports)
+			found->second->ports--;
+		if (getenv("IOKITD_TRACE"))
+			fprintf(stderr, "iokitd: surface %u: a port of it has no senders left\n", id);
+		appleSurfaceMaybeFree(id);
+		dispatch_release(source);
+	});
+	dispatch_resume(source);
+	// (the end handed out is closed here once the fileport has it: routine 3100 makes the port on this same turn)
+	int given = pair[1];
+	dispatch_async(dispatch_get_main_queue(), ^{ close(given); });
+	return given;
+}
+
+// A surface looked up that was freed: a wrong free would show as this line (and as a black picture without it).
+// (the "selector" of a miss that is no client call: a GPU client's two-plane upload, hostUpload)
+static const uint32_t kAppleSurfaceMissedPlanarUpload = 0xffff0001;
+
+static void appleSurfaceLookupMissed(uint32_t id, uint32_t selector)
+{
+	if (id && id < gAppleSurfaceNextID)
+		os_log_error(OS_LOG_DEFAULT, "iokitd: surface %u was looked up (selector %u%s) after it was freed", id, selector,
+			selector == kAppleSurfaceMissedPlanarUpload ? ": a GPU client's two-plane upload" : "");
+}
 
 static int appleSurfaceFile(uint64_t size, void** mapped)
 {
@@ -214,9 +357,8 @@ static int appleSurfaceFile(uint64_t size, void** mapped)
 
 static AppleSurface* appleSurfaceCreate(uint32_t width, uint32_t height, uint32_t bytesPerElement, uint32_t format, uint32_t bytesPerRow, uint64_t size)
 {
-	static uint32_t nextID = 1;
 	AppleSurface* surface = new AppleSurface();
-	surface->id = nextID++;
+	surface->id = gAppleSurfaceNextID++;
 	surface->width = width;
 	surface->height = height;
 	surface->bytesPerElement = bytesPerElement ? bytesPerElement : 4;
@@ -302,7 +444,11 @@ static AppleSurface* gDisplaySurface;
 static AppleSurface* displaySurface(void)
 {
 	if (!gDisplaySurface)
+	{
 		gDisplaySurface = appleSurfaceCreate(1920, 1200, 4, 'BGRA', 0, 0);
+		if (gDisplaySurface)
+			gDisplaySurface->pinned = true;
+	}
 	return gDisplaySurface;
 }
 
@@ -356,6 +502,13 @@ class AppleSurfaceClient : public AppleUserClient
 public:
 	AppleSurfaceClient(uint32_t type) : AppleUserClient("IOSurfaceRoot", type, 0, nullptr) {}
 
+	// juicebox: what this connection holds is let go when it goes (its process ended or closed it)
+	~AppleSurfaceClient() override
+	{
+		for (uint32_t id : m_held)
+			appleSurfaceUnhold(id);
+	}
+
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments* arguments) override
 	{
 		if (selector == 13 && arguments->structureOutput && arguments->structureOutputSize >= 40)
@@ -363,6 +516,17 @@ public:
 			struct { uint32_t addressMask, rowMask; uint64_t pageMask, maxWidth, maxHeight, more; } limits = { 0x7f, 0x7f, 0x7fff, 0x4000, 0x4000, 0x10000 };
 			memcpy(arguments->structureOutput, &limits, sizeof(limits));
 			arguments->structureOutputSize = sizeof(limits);
+			return kIOReturnSuccess;
+		}
+		if (selector == 0x10004 && arguments->scalarInputCount >= 1)
+		{
+			// juicebox: a program lets a surface go (its last reference, CFRelease): trap 4, then 5, each with the surface's
+			// ID (measured: one create and one release give 0, then 0x10004 and 0x10005; earlier releases while references
+			// remain, a port made or let go give neither). This connection no longer holds it.
+			releaseHeld((uint32_t) arguments->scalarInput[0]);
+			if (arguments->scalarOutputCount >= 1)
+				arguments->scalarOutput[0] = 0;
+			arguments->structureOutputSize = 0;
 			return kIOReturnSuccess;
 		}
 		if (selector >= 0x10000 && selector <= 0x10009)
@@ -488,7 +652,10 @@ public:
 				id &= 0xffffff;
 			auto found = gAppleSurfaces.find(id);
 			if (found == gAppleSurfaces.end())
+			{
+				appleSurfaceLookupMissed(id, selector);
 				return kIOReturnNotFound;
+			}
 			surface = found->second;
 		}
 		else if (selector == 35 && arguments->scalarInputCount >= 1 && arguments->scalarOutputCount >= 1)
@@ -597,8 +764,14 @@ public:
 					memcpy((uint8_t*) found->second->shared + 0x34 + fields[i].offset, in + fields[i].offset, fields[i].size);
 			return kIOReturnSuccess;
 		}
+		else if (selector == 1 && arguments->scalarInputCount >= 1)
+		{
+			// release (as a kernel's interface has it; the framework lets go through trap 4, above)
+			releaseHeld((uint32_t) arguments->scalarInput[0]);
+			return kIOReturnSuccess;
+		}
 		else if (selector == 1 || selector == 14 || selector == 15)
-			return kIOReturnSuccess; // release, the use count up and down: nothing is freed yet
+			return kIOReturnSuccess; // the use count up and down: nothing is kept of it
 		else if (selector == 5 || selector == 9 || selector == 11 || selector == 20 || selector == 21 || selector == 22 || selector == 24
 			|| selector == 27 || selector == 33 || selector == 46 || selector == 47
 			|| selector == 43 || selector == 45 || selector == 57 || selector == 61)
@@ -612,8 +785,23 @@ public:
 		if (!arguments->structureOutput || arguments->structureOutputSize < 128)
 			return kIOReturnBadArgument;
 		appleSurfaceRecord(surface, arguments->structureOutput, arguments->structureOutputSize);
+		// (made or looked up: this connection holds it, once however often it looks it up, until it lets it go: 252
+		// creates and lookups in the simulator's render server came with 28 releases)
+		if (m_held.insert(surface->id).second)
+			appleSurfaceHold(surface);
 		return kIOReturnSuccess;
 	}
+
+private:
+	std::set<uint32_t> m_held;
+
+	void releaseHeld(uint32_t id)
+	{
+		if (m_held.erase(id))
+			appleSurfaceUnhold(id);
+	}
+
+public:
 
 	// (client memory types: 1 the graphics comm page; a surface's three pieces are its ID times 4, and up)
 	enum : uint32_t { kCommPageMemory = 1 };
@@ -630,21 +818,12 @@ public:
 		auto found = gAppleSurfaces.find(type / 4);
 		if (found != gAppleSurfaces.end() && type % 4 == 3)
 		{
-			// (the file that names the surface, for its port: selector 35)
-			static std::map<uint32_t, int> names;
-			if (!names.count(type / 4))
-			{
-				void* mapped = nullptr;
-				int made = appleSurfaceFile(0x1000, &mapped);
-				if (made < 0 || !mapped || mapped == MAP_FAILED)
-					return kIOReturnNoMemory;
-				uint64_t words[2] = { 0x41535246504f5254ull /* "ASRFPORT" */, type / 4 };
-				memcpy(mapped, words, sizeof(words));
-				munmap(mapped, 0x1000);
-				names[type / 4] = made;
-			}
-			*fd = names[type / 4];
-			*size = 0x1000;
+			// (a port for the surface: selector 35; it holds the surface while it has senders, appleSurfacePortFile)
+			int given = appleSurfacePortFile(found->second);
+			if (given < 0)
+				return kIOReturnNoMemory;
+			*fd = given;
+			*size = 16;
 			return kIOReturnSuccess;
 		}
 		if (found == gAppleSurfaces.end() || type % 4 > 2 || found->second->fd[type % 4] < 0)
@@ -1669,7 +1848,13 @@ private:
 		{
 			// (a two-plane surface's samples as one picture of four components: see hostSurfaceTexture)
 			auto found = gAppleSurfaces.find(planar->second);
-			if (found == gAppleSurfaces.end() || !found->second->pixels || found->second->planeCount != 2)
+			if (found == gAppleSurfaces.end())
+			{
+				// (a texture over a two-plane surface drawn after the surface was freed: its picture would be stale)
+				appleSurfaceLookupMissed(planar->second, kAppleSurfaceMissedPlanarUpload);
+				return;
+			}
+			if (!found->second->pixels || found->second->planeCount != 2)
 				return;
 			const AppleSurface* surface = found->second;
 			const AppleSurface::Plane& luma = surface->planes[0];

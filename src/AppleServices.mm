@@ -204,8 +204,8 @@ struct AppleSurface
 	// whoever asks; in the shared region: +0x20 a seed that moves with every change, +0x28 the serialized size
 	CFMutableDictionaryRef values;
 	CFDataRef serialized;
-	// juicebox: who holds it, as a kernel counts. Each connection that made the surface or looked it up holds it once
-	// for each time, until it releases it (selector 1) or goes away; and each Mach port made for it
+	// juicebox: who holds it, as a kernel counts. Each connection that made the surface or looked it up holds it (once,
+	// however often it looked it up) until it lets it go (trap 4, or selector 1) or goes away; and each Mach port made for it
 	// (IOSurfaceCreateMachPort, selector 35) holds it while the port has a send right anywhere. Such a port is a
 	// fileport of one end of a socket pair whose other end iokitd keeps: darlingserver closes a fileport's file when
 	// its last send right goes (fileport_notify), so the last copy of that end closing is the port's no-senders, and
@@ -489,9 +489,8 @@ public:
 	// juicebox: what this connection holds is let go when it goes (its process ended or closed it)
 	~AppleSurfaceClient() override
 	{
-		for (auto& held : m_held)
-			for (uint32_t i = 0; i < held.second; i++)
-				appleSurfaceUnhold(held.first);
+		for (uint32_t id : m_held)
+			appleSurfaceUnhold(id);
 	}
 
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments* arguments) override
@@ -501,6 +500,17 @@ public:
 			struct { uint32_t addressMask, rowMask; uint64_t pageMask, maxWidth, maxHeight, more; } limits = { 0x7f, 0x7f, 0x7fff, 0x4000, 0x4000, 0x10000 };
 			memcpy(arguments->structureOutput, &limits, sizeof(limits));
 			arguments->structureOutputSize = sizeof(limits);
+			return kIOReturnSuccess;
+		}
+		if (selector == 0x10004 && arguments->scalarInputCount >= 1)
+		{
+			// juicebox: a program lets a surface go (its last reference, CFRelease): trap 4, then 5, each with the surface's
+			// ID (measured: one create and one release give 0, then 0x10004 and 0x10005; earlier releases while references
+			// remain, a port made or let go give neither). This connection no longer holds it.
+			releaseHeld((uint32_t) arguments->scalarInput[0]);
+			if (arguments->scalarOutputCount >= 1)
+				arguments->scalarOutput[0] = 0;
+			arguments->structureOutputSize = 0;
 			return kIOReturnSuccess;
 		}
 		if (selector >= 0x10000 && selector <= 0x10009)
@@ -740,15 +750,8 @@ public:
 		}
 		else if (selector == 1 && arguments->scalarInputCount >= 1)
 		{
-			// release: what this connection held of it (juicebox: freed once nobody holds it, appleSurfaceUnhold)
-			uint32_t id = (uint32_t) arguments->scalarInput[0];
-			auto held = m_held.find(id);
-			if (held != m_held.end())
-			{
-				if (--held->second == 0)
-					m_held.erase(held);
-				appleSurfaceUnhold(id);
-			}
+			// release (as a kernel's interface has it; the framework lets go through trap 4, above)
+			releaseHeld((uint32_t) arguments->scalarInput[0]);
 			return kIOReturnSuccess;
 		}
 		else if (selector == 1 || selector == 14 || selector == 15)
@@ -766,14 +769,21 @@ public:
 		if (!arguments->structureOutput || arguments->structureOutputSize < 128)
 			return kIOReturnBadArgument;
 		appleSurfaceRecord(surface, arguments->structureOutput, arguments->structureOutputSize);
-		// (made or looked up: this connection holds it once more)
-		appleSurfaceHold(surface);
-		m_held[surface->id]++;
+		// (made or looked up: this connection holds it, once however often it looks it up, until it lets it go: 252
+		// creates and lookups in the simulator's render server came with 28 releases)
+		if (m_held.insert(surface->id).second)
+			appleSurfaceHold(surface);
 		return kIOReturnSuccess;
 	}
 
 private:
-	std::map<uint32_t, uint32_t> m_held;
+	std::set<uint32_t> m_held;
+
+	void releaseHeld(uint32_t id)
+	{
+		if (m_held.erase(id))
+			appleSurfaceUnhold(id);
+	}
 
 public:
 

@@ -11,6 +11,9 @@
 #include <IOKit/hidsystem/IOHIDShared.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <dispatch/dispatch.h>
+#include <os/log.h>
 #include <unistd.h>
 #include <time.h>
 #include <cstring>
@@ -201,19 +204,21 @@ struct AppleSurface
 	// whoever asks; in the shared region: +0x20 a seed that moves with every change, +0x28 the serialized size
 	CFMutableDictionaryRef values;
 	CFDataRef serialized;
-	// juicebox: who holds it. Each connection that made the surface or looked it up holds it once for each time, until
-	// it releases it (selector 1) or goes away; a surface held by nobody for kAppleSurfaceGrace is freed. (A kernel
-	// frees it when its last reference goes, a Mach port for it included; here a port is a file of applehost's,
-	// unseen, so the grace covers a port on its way to a process that hasn't looked it up yet.) iokitd's own (the
-	// display's) are pinned.
+	// juicebox: who holds it, as a kernel counts. Each connection that made the surface or looked it up holds it once
+	// for each time, until it releases it (selector 1) or goes away; and each Mach port made for it
+	// (IOSurfaceCreateMachPort, selector 35) holds it while the port has a send right anywhere. Such a port is a
+	// fileport of one end of a socket pair whose other end iokitd keeps: darlingserver closes a fileport's file when
+	// its last send right goes (fileport_notify), so the last copy of that end closing is the port's no-senders, and
+	// iokitd reads it as the end of its own end. A surface neither held nor named by a port is freed. iokitd's own
+	// (the display's) are pinned.
 	uint32_t holds;
+	uint32_t ports;
 	bool pinned;
 	uint64_t epoch;
 };
 
 static std::map<uint32_t, AppleSurface*> gAppleSurfaces;
-static std::map<uint32_t, int> gAppleSurfaceNames; // a surface's port file (clientMemory, type ID * 4 + 3)
-static const int64_t kAppleSurfaceGrace = 10 * NSEC_PER_SEC;
+static uint32_t gAppleSurfaceNextID = 1; // (the next ID a surface gets: one below it and not kept was freed)
 
 // Its files and mappings closed, its values released, and it is forgotten.
 static void appleSurfaceFree(AppleSurface* surface)
@@ -229,12 +234,6 @@ static void appleSurfaceFree(AppleSurface* surface)
 		CFRelease(surface->values);
 	if (surface->serialized)
 		CFRelease(surface->serialized);
-	auto name = gAppleSurfaceNames.find(surface->id);
-	if (name != gAppleSurfaceNames.end())
-	{
-		close(name->second);
-		gAppleSurfaceNames.erase(name);
-	}
 	if (getenv("IOKITD_TRACE"))
 		fprintf(stderr, "iokitd: surface %u freed\n", surface->id);
 	gAppleSurfaces.erase(surface->id);
@@ -247,23 +246,80 @@ static void appleSurfaceHold(AppleSurface* surface)
 	surface->epoch++;
 }
 
-// (on the main queue, as every call to iokitd is)
+// A surface neither held nor named by a port is freed, after the call that let it go has answered (on the main queue,
+// as every call to iokitd is).
+static void appleSurfaceMaybeFree(uint32_t id)
+{
+	auto found = gAppleSurfaces.find(id);
+	if (found == gAppleSurfaces.end() || found->second->holds || found->second->ports || found->second->pinned)
+		return;
+	uint64_t epoch = ++found->second->epoch;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		auto still = gAppleSurfaces.find(id);
+		if (still != gAppleSurfaces.end() && !still->second->holds && !still->second->ports && !still->second->pinned && still->second->epoch == epoch)
+			appleSurfaceFree(still->second);
+	});
+}
+
 static void appleSurfaceUnhold(uint32_t id)
 {
 	auto found = gAppleSurfaces.find(id);
 	if (found == gAppleSurfaces.end())
 		return;
-	AppleSurface* surface = found->second;
-	if (surface->holds)
-		surface->holds--;
-	if (surface->holds || surface->pinned)
-		return;
-	uint64_t epoch = ++surface->epoch;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kAppleSurfaceGrace), dispatch_get_main_queue(), ^{
-		auto still = gAppleSurfaces.find(id);
-		if (still != gAppleSurfaces.end() && !still->second->holds && !still->second->pinned && still->second->epoch == epoch)
-			appleSurfaceFree(still->second);
+	if (found->second->holds)
+		found->second->holds--;
+	appleSurfaceMaybeFree(id);
+}
+
+// A port for the surface: one end of a socket pair, the surface's name in its queue (applehost reads it with
+// MSG_PEEK, surface_of_port), handed out as a fileport; iokitd keeps the other end and watches for its end.
+static int appleSurfacePortFile(AppleSurface* surface)
+{
+	int pair[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+		return -1;
+	fcntl(pair[0], F_SETFD, FD_CLOEXEC);
+	fcntl(pair[1], F_SETFD, FD_CLOEXEC);
+	uint64_t words[2] = { 0x41535246504f5254ull /* "ASRFPORT" */, surface->id };
+	if (write(pair[0], words, sizeof(words)) != sizeof(words))
+	{
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
+	}
+	uint32_t id = surface->id;
+	surface->ports++;
+	surface->epoch++;
+	int kept = pair[0];
+	dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, kept, 0, dispatch_get_main_queue());
+	dispatch_source_set_event_handler(source, ^{
+		char byte;
+		if (read(kept, &byte, 1) > 0)
+			return; // (nothing is written that way; whatever it is, not the end)
+		dispatch_source_cancel(source);
 	});
+	dispatch_source_set_cancel_handler(source, ^{
+		close(kept);
+		auto found = gAppleSurfaces.find(id);
+		if (found != gAppleSurfaces.end() && found->second->ports)
+			found->second->ports--;
+		if (getenv("IOKITD_TRACE"))
+			fprintf(stderr, "iokitd: surface %u: a port of it has no senders left\n", id);
+		appleSurfaceMaybeFree(id);
+		dispatch_release(source);
+	});
+	dispatch_resume(source);
+	// (the end handed out is closed here once the fileport has it: routine 3100 makes the port on this same turn)
+	int given = pair[1];
+	dispatch_async(dispatch_get_main_queue(), ^{ close(given); });
+	return given;
+}
+
+// A surface looked up that was freed: a wrong free would show as this line (and as a black picture without it).
+static void appleSurfaceLookupMissed(uint32_t id, uint32_t selector)
+{
+	if (id && id < gAppleSurfaceNextID)
+		os_log_error(OS_LOG_DEFAULT, "iokitd: surface %u was looked up (selector %u) after it was freed", id, selector);
 }
 
 static int appleSurfaceFile(uint64_t size, void** mapped)
@@ -287,9 +343,8 @@ static int appleSurfaceFile(uint64_t size, void** mapped)
 
 static AppleSurface* appleSurfaceCreate(uint32_t width, uint32_t height, uint32_t bytesPerElement, uint32_t format, uint32_t bytesPerRow, uint64_t size)
 {
-	static uint32_t nextID = 1;
 	AppleSurface* surface = new AppleSurface();
-	surface->id = nextID++;
+	surface->id = gAppleSurfaceNextID++;
 	surface->width = width;
 	surface->height = height;
 	surface->bytesPerElement = bytesPerElement ? bytesPerElement : 4;
@@ -571,7 +626,10 @@ public:
 				id &= 0xffffff;
 			auto found = gAppleSurfaces.find(id);
 			if (found == gAppleSurfaces.end())
+			{
+				appleSurfaceLookupMissed(id, selector);
 				return kIOReturnNotFound;
+			}
 			surface = found->second;
 		}
 		else if (selector == 35 && arguments->scalarInputCount >= 1 && arguments->scalarOutputCount >= 1)
@@ -734,21 +792,12 @@ public:
 		auto found = gAppleSurfaces.find(type / 4);
 		if (found != gAppleSurfaces.end() && type % 4 == 3)
 		{
-			// (the file that names the surface, for its port: selector 35)
-			std::map<uint32_t, int>& names = gAppleSurfaceNames;
-			if (!names.count(type / 4))
-			{
-				void* mapped = nullptr;
-				int made = appleSurfaceFile(0x1000, &mapped);
-				if (made < 0 || !mapped || mapped == MAP_FAILED)
-					return kIOReturnNoMemory;
-				uint64_t words[2] = { 0x41535246504f5254ull /* "ASRFPORT" */, type / 4 };
-				memcpy(mapped, words, sizeof(words));
-				munmap(mapped, 0x1000);
-				names[type / 4] = made;
-			}
-			*fd = names[type / 4];
-			*size = 0x1000;
+			// (a port for the surface: selector 35; it holds the surface while it has senders, appleSurfacePortFile)
+			int given = appleSurfacePortFile(found->second);
+			if (given < 0)
+				return kIOReturnNoMemory;
+			*fd = given;
+			*size = 16;
 			return kIOReturnSuccess;
 		}
 		if (found == gAppleSurfaces.end() || type % 4 > 2 || found->second->fd[type % 4] < 0)

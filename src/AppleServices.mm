@@ -9,6 +9,7 @@
 #include "ServiceRegistry.h"
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/hidsystem/IOHIDShared.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -292,10 +293,19 @@ static int appleSurfacePortFile(AppleSurface* surface)
 	surface->epoch++;
 	int kept = pair[0];
 	dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, kept, 0, dispatch_get_main_queue());
+	fcntl(kept, F_SETFL, fcntl(kept, F_GETFL) | O_NONBLOCK); // (a spurious wakeup must not block the main queue)
 	dispatch_source_set_event_handler(source, ^{
 		char byte;
-		if (read(kept, &byte, 1) > 0)
+		ssize_t got = read(kept, &byte, 1);
+		if (got > 0)
 			return; // (nothing is written that way; whatever it is, not the end)
+		if (got < 0 && (errno == EINTR || errno == EAGAIN))
+			return; // (no end: an interrupted or spurious wakeup)
+		// The end: 0, or ECONNRESET, which is how Linux ends a Unix socket whose peer closed with data unread (the
+		// surface's name is still in the other end's queue when its last copy closes). Any other error is logged and
+		// taken as the end too, so that the surface isn't held for good by a socket that can't be read.
+		if (got < 0 && errno != ECONNRESET)
+			os_log_error(OS_LOG_DEFAULT, "iokitd: surface %u: a port's socket answered %d (%s); taken as the port's end", id, errno, strerror(errno));
 		dispatch_source_cancel(source);
 	});
 	dispatch_source_set_cancel_handler(source, ^{
@@ -316,10 +326,14 @@ static int appleSurfacePortFile(AppleSurface* surface)
 }
 
 // A surface looked up that was freed: a wrong free would show as this line (and as a black picture without it).
+// (the "selector" of a miss that is no client call: a GPU client's two-plane upload, hostUpload)
+static const uint32_t kAppleSurfaceMissedPlanarUpload = 0xffff0001;
+
 static void appleSurfaceLookupMissed(uint32_t id, uint32_t selector)
 {
 	if (id && id < gAppleSurfaceNextID)
-		os_log_error(OS_LOG_DEFAULT, "iokitd: surface %u was looked up (selector %u) after it was freed", id, selector);
+		os_log_error(OS_LOG_DEFAULT, "iokitd: surface %u was looked up (selector %u%s) after it was freed", id, selector,
+			selector == kAppleSurfaceMissedPlanarUpload ? ": a GPU client's two-plane upload" : "");
 }
 
 static int appleSurfaceFile(uint64_t size, void** mapped)
@@ -430,9 +444,11 @@ static AppleSurface* gDisplaySurface;
 static AppleSurface* displaySurface(void)
 {
 	if (!gDisplaySurface)
+	{
 		gDisplaySurface = appleSurfaceCreate(1920, 1200, 4, 'BGRA', 0, 0);
 		if (gDisplaySurface)
 			gDisplaySurface->pinned = true;
+	}
 	return gDisplaySurface;
 }
 
@@ -1832,7 +1848,13 @@ private:
 		{
 			// (a two-plane surface's samples as one picture of four components: see hostSurfaceTexture)
 			auto found = gAppleSurfaces.find(planar->second);
-			if (found == gAppleSurfaces.end() || !found->second->pixels || found->second->planeCount != 2)
+			if (found == gAppleSurfaces.end())
+			{
+				// (a texture over a two-plane surface drawn after the surface was freed: its picture would be stale)
+				appleSurfaceLookupMissed(planar->second, kAppleSurfaceMissedPlanarUpload);
+				return;
+			}
+			if (!found->second->pixels || found->second->planeCount != 2)
 				return;
 			const AppleSurface* surface = found->second;
 			const AppleSurface::Plane& luma = surface->planes[0];

@@ -89,6 +89,7 @@ public:
 			void* memory = mmap(nullptr, m_memorySize, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, 0);
 			if (memory == MAP_FAILED)
 				return kIOReturnNoMemory;
+			m_memory = memory;
 			if (m_initMemory)
 				m_initMemory(memory, m_memorySize);
 		}
@@ -103,6 +104,17 @@ private:
 	size_t m_memorySize;
 	void (*m_initMemory)(void*, size_t);
 	int m_fd = -1;
+	void* m_memory = nullptr;
+
+public:
+	// juicebox: the connection's memory goes with it (each one a file and a mapping, kept for good before)
+	~AppleUserClient() override
+	{
+		if (m_memory)
+			munmap(m_memory, m_memorySize);
+		if (m_fd >= 0)
+			close(m_fd);
+	}
 };
 
 class AppleService : public IOService
@@ -189,9 +201,70 @@ struct AppleSurface
 	// whoever asks; in the shared region: +0x20 a seed that moves with every change, +0x28 the serialized size
 	CFMutableDictionaryRef values;
 	CFDataRef serialized;
+	// juicebox: who holds it. Each connection that made the surface or looked it up holds it once for each time, until
+	// it releases it (selector 1) or goes away; a surface held by nobody for kAppleSurfaceGrace is freed. (A kernel
+	// frees it when its last reference goes, a Mach port for it included; here a port is a file of applehost's,
+	// unseen, so the grace covers a port on its way to a process that hasn't looked it up yet.) iokitd's own (the
+	// display's) are pinned.
+	uint32_t holds;
+	bool pinned;
+	uint64_t epoch;
 };
 
 static std::map<uint32_t, AppleSurface*> gAppleSurfaces;
+static std::map<uint32_t, int> gAppleSurfaceNames; // a surface's port file (clientMemory, type ID * 4 + 3)
+static const int64_t kAppleSurfaceGrace = 10 * NSEC_PER_SEC;
+
+// Its files and mappings closed, its values released, and it is forgotten.
+static void appleSurfaceFree(AppleSurface* surface)
+{
+	for (int i = 0; i < 3; i++)
+		if (surface->fd[i] >= 0)
+			close(surface->fd[i]);
+	if (surface->pixels)
+		munmap(surface->pixels, surface->size);
+	if (surface->shared)
+		munmap(surface->shared, 0x4000);
+	if (surface->values)
+		CFRelease(surface->values);
+	if (surface->serialized)
+		CFRelease(surface->serialized);
+	auto name = gAppleSurfaceNames.find(surface->id);
+	if (name != gAppleSurfaceNames.end())
+	{
+		close(name->second);
+		gAppleSurfaceNames.erase(name);
+	}
+	if (getenv("IOKITD_TRACE"))
+		fprintf(stderr, "iokitd: surface %u freed\n", surface->id);
+	gAppleSurfaces.erase(surface->id);
+	delete surface;
+}
+
+static void appleSurfaceHold(AppleSurface* surface)
+{
+	surface->holds++;
+	surface->epoch++;
+}
+
+// (on the main queue, as every call to iokitd is)
+static void appleSurfaceUnhold(uint32_t id)
+{
+	auto found = gAppleSurfaces.find(id);
+	if (found == gAppleSurfaces.end())
+		return;
+	AppleSurface* surface = found->second;
+	if (surface->holds)
+		surface->holds--;
+	if (surface->holds || surface->pinned)
+		return;
+	uint64_t epoch = ++surface->epoch;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kAppleSurfaceGrace), dispatch_get_main_queue(), ^{
+		auto still = gAppleSurfaces.find(id);
+		if (still != gAppleSurfaces.end() && !still->second->holds && !still->second->pinned && still->second->epoch == epoch)
+			appleSurfaceFree(still->second);
+	});
+}
 
 static int appleSurfaceFile(uint64_t size, void** mapped)
 {
@@ -303,6 +376,8 @@ static AppleSurface* displaySurface(void)
 {
 	if (!gDisplaySurface)
 		gDisplaySurface = appleSurfaceCreate(1920, 1200, 4, 'BGRA', 0, 0);
+		if (gDisplaySurface)
+			gDisplaySurface->pinned = true;
 	return gDisplaySurface;
 }
 
@@ -355,6 +430,14 @@ class AppleSurfaceClient : public AppleUserClient
 {
 public:
 	AppleSurfaceClient(uint32_t type) : AppleUserClient("IOSurfaceRoot", type, 0, nullptr) {}
+
+	// juicebox: what this connection holds is let go when it goes (its process ended or closed it)
+	~AppleSurfaceClient() override
+	{
+		for (auto& held : m_held)
+			for (uint32_t i = 0; i < held.second; i++)
+				appleSurfaceUnhold(held.first);
+	}
 
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments* arguments) override
 	{
@@ -597,8 +680,21 @@ public:
 					memcpy((uint8_t*) found->second->shared + 0x34 + fields[i].offset, in + fields[i].offset, fields[i].size);
 			return kIOReturnSuccess;
 		}
+		else if (selector == 1 && arguments->scalarInputCount >= 1)
+		{
+			// release: what this connection held of it (juicebox: freed once nobody holds it, appleSurfaceUnhold)
+			uint32_t id = (uint32_t) arguments->scalarInput[0];
+			auto held = m_held.find(id);
+			if (held != m_held.end())
+			{
+				if (--held->second == 0)
+					m_held.erase(held);
+				appleSurfaceUnhold(id);
+			}
+			return kIOReturnSuccess;
+		}
 		else if (selector == 1 || selector == 14 || selector == 15)
-			return kIOReturnSuccess; // release, the use count up and down: nothing is freed yet
+			return kIOReturnSuccess; // the use count up and down: nothing is kept of it
 		else if (selector == 5 || selector == 9 || selector == 11 || selector == 20 || selector == 21 || selector == 22 || selector == 24
 			|| selector == 27 || selector == 33 || selector == 46 || selector == 47
 			|| selector == 43 || selector == 45 || selector == 57 || selector == 61)
@@ -612,8 +708,16 @@ public:
 		if (!arguments->structureOutput || arguments->structureOutputSize < 128)
 			return kIOReturnBadArgument;
 		appleSurfaceRecord(surface, arguments->structureOutput, arguments->structureOutputSize);
+		// (made or looked up: this connection holds it once more)
+		appleSurfaceHold(surface);
+		m_held[surface->id]++;
 		return kIOReturnSuccess;
 	}
+
+private:
+	std::map<uint32_t, uint32_t> m_held;
+
+public:
 
 	// (client memory types: 1 the graphics comm page; a surface's three pieces are its ID times 4, and up)
 	enum : uint32_t { kCommPageMemory = 1 };
@@ -631,7 +735,7 @@ public:
 		if (found != gAppleSurfaces.end() && type % 4 == 3)
 		{
 			// (the file that names the surface, for its port: selector 35)
-			static std::map<uint32_t, int> names;
+			std::map<uint32_t, int>& names = gAppleSurfaceNames;
 			if (!names.count(type / 4))
 			{
 				void* mapped = nullptr;

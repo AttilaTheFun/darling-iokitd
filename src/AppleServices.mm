@@ -221,9 +221,12 @@ struct AppleSurface
 static std::map<uint32_t, AppleSurface*> gAppleSurfaces;
 static uint32_t gAppleSurfaceNextID = 1; // (the next ID a surface gets: one below it and not kept was freed)
 
-// Its files and mappings closed, its values released, and it is forgotten.
+static void appleSurfaceGoneAtHost(uint32_t id);
+
+// Its files and mappings closed, its values released, and it is forgotten, at the Metal host too.
 static void appleSurfaceFree(AppleSurface* surface)
 {
+	appleSurfaceGoneAtHost(surface->id);
 	for (int i = 0; i < 3; i++)
 		if (surface->fd[i] >= 0)
 			close(surface->fd[i]);
@@ -1017,7 +1020,37 @@ public:
 class ParavirtGPUClient : public AppleUserClient
 {
 public:
-	ParavirtGPUClient(uint32_t type) : AppleUserClient("AppleParavirtGPU", type, 0, nullptr) {}
+	ParavirtGPUClient(uint32_t type) : AppleUserClient("AppleParavirtGPU", type, 0, nullptr) { clients().insert(this); }
+
+	// Every GPU client there is
+	static std::set<ParavirtGPUClient*>& clients()
+	{
+		static std::set<ParavirtGPUClient*> all;
+		return all;
+	}
+
+	// A surface nobody holds any more is freed: the textures this client had over it go at the host, and the host's
+	// buffer over its memory, which kept every page of it for as long as the client lived (the simulator's render
+	// server's never ends: 170 MB for each UI test). A program that still had such a texture would hold the surface, so
+	// none is drawn with again. What is already submitted was sent to the host before this, and keeps what it uses there.
+	void surfaceGone(uint32_t surfaceID)
+	{
+		if (!m_hostSurfaces.count(surfaceID))
+			return;
+		std::vector<uint32_t> over;
+		for (auto& t : m_surfaceOf)
+			if (t.second == surfaceID)
+				over.push_back(t.first);
+		for (uint32_t reference : over)
+			hostForgetTexture(reference);
+		if (MetalHost* to = host())
+		{
+			vkmtl::Writer gone;
+			gone.u64(m_hostBase | kHostSurface | surfaceID);
+			to->send(vkmtl::kObjectDelete, gone.bytes);
+		}
+		m_hostSurfaces.erase(surfaceID);
+	}
 
 	// A client goes when its process lets go of it (iokitd deletes an object whose port has no senders left): what it
 	// made goes with it. The host's objects are under one connection of iokitd's for every process, which never ends,
@@ -1026,6 +1059,7 @@ public:
 	// grew mtlvk past 5 GB). Deleting an object the host doesn't have is nothing to it.
 	~ParavirtGPUClient() override
 	{
+		clients().erase(this);
 		MetalHost* to = m_hostBase ? MetalHost::shared() : nullptr;
 		if (to)
 		{
@@ -1323,6 +1357,9 @@ public:
 						m_formats[reference] = hostFormat(*(const uint16_t*) (asked + 24));
 						if (m_dims.count(parent)) m_dims[reference] = m_dims[parent];
 						m_viewOf[reference] = parent;
+						auto surface = m_surfaceOf.find(parent);
+						if (surface != m_surfaceOf.end())
+							m_surfaceOf[reference] = surface->second;
 					}
 				}
 				noteNot(reference, taken, m_hostTextures.count(parent) ? "a view the host refused" : "a view of a texture that is not there", *(const uint16_t*) (asked + 24), parent, 0);
@@ -1640,6 +1677,7 @@ private:
 		m_hostPlanar.erase(reference);
 		m_viewOf.erase(reference);
 		m_hostDrawn.erase(reference);
+		m_surfaceOf.erase(reference);
 	}
 
 	// The format the host keeps a texture of the GPU's own in. Apple's extended-range 10-bit formats (550, alpha
@@ -2236,6 +2274,8 @@ private:
 				m_hostPlanar[reference] = surfaceID;
 			}
 		}
+		if (taken)
+			m_surfaceOf[reference] = surfaceID;
 		noteNot(reference, taken, "over a surface, refused", d.pixelFormat, d.width, d.height);
 		if (getenv("IOKITD_TRACE"))
 			fprintf(stderr, "iokitd: GPU texture %u is surface %u (%llu by %llu, format %u, usage 0x%llx) at the host: %s\n", reference, surfaceID,
@@ -3221,6 +3261,7 @@ private:
 	uint64_t m_hostBase = 0, m_hostCommandBuffers = 0;
 	std::map<uint32_t, bool> m_hostBuffers, m_hostTextures, m_hostFunctions, m_hostPipelines, m_hostSurfaces;
 	std::map<uint32_t, uint32_t> m_buffers; // the plugin's reference for a buffer -> its resource
+	std::map<uint32_t, uint32_t> m_surfaceOf; // a texture over a surface, or a view of one -> the surface
 	std::map<uint32_t, uint32_t> m_viewOf; // a texture that is a view -> the texture it is a view of
 	std::map<uint32_t, uint32_t> m_formats; // a texture at the host -> its pixel format there
 	std::map<uint32_t, uint32_t> m_samples; // ... and how many samples a pixel of it has
@@ -3242,6 +3283,12 @@ private:
 	uint32_t m_commandQueues = 0, m_notificationQueues = 0, m_resources = 0, m_sharedMemories = 0;
 	uint64_t m_resourceCursor = 0x114000;
 };
+
+static void appleSurfaceGoneAtHost(uint32_t id)
+{
+	for (ParavirtGPUClient* client : ParavirtGPUClient::clients())
+		client->surfaceGone(id);
+}
 
 const uint8_t ParavirtGPUClient::kHostCapabilities[292] = {
 	0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00,

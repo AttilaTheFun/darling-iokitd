@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <string>
 #include <set>
+#include <deque>
 #include <map>
 #include <IOKit/IOCFUnserialize.h>
 #include <IOKit/IOCFSerialize.h>
@@ -221,9 +222,12 @@ struct AppleSurface
 static std::map<uint32_t, AppleSurface*> gAppleSurfaces;
 static uint32_t gAppleSurfaceNextID = 1; // (the next ID a surface gets: one below it and not kept was freed)
 
-// Its files and mappings closed, its values released, and it is forgotten.
+static void appleSurfaceGoneAtHost(uint32_t id);
+
+// Its files and mappings closed, its values released, and it is forgotten, at the Metal host too.
 static void appleSurfaceFree(AppleSurface* surface)
 {
+	appleSurfaceGoneAtHost(surface->id);
 	for (int i = 0; i < 3; i++)
 		if (surface->fd[i] >= 0)
 			close(surface->fd[i]);
@@ -1017,7 +1021,37 @@ public:
 class ParavirtGPUClient : public AppleUserClient
 {
 public:
-	ParavirtGPUClient(uint32_t type) : AppleUserClient("AppleParavirtGPU", type, 0, nullptr) {}
+	ParavirtGPUClient(uint32_t type) : AppleUserClient("AppleParavirtGPU", type, 0, nullptr) { clients().insert(this); }
+
+	// Every GPU client there is
+	static std::set<ParavirtGPUClient*>& clients()
+	{
+		static std::set<ParavirtGPUClient*> all;
+		return all;
+	}
+
+	// A surface nobody holds any more is freed: the textures this client had over it go at the host, and the host's
+	// buffer over its memory, which kept every page of it for as long as the client lived (the simulator's render
+	// server's never ends: 170 MB for each UI test). A program that still had such a texture would hold the surface, so
+	// none is drawn with again. What is already submitted was sent to the host before this, and keeps what it uses there.
+	void surfaceGone(uint32_t surfaceID)
+	{
+		if (!m_hostSurfaces.count(surfaceID))
+			return;
+		std::vector<uint32_t> over;
+		for (auto& t : m_surfaceOf)
+			if (t.second == surfaceID)
+				over.push_back(t.first);
+		for (uint32_t reference : over)
+			hostForgetTexture(reference);
+		if (MetalHost* to = host())
+		{
+			vkmtl::Writer gone;
+			gone.u64(m_hostBase | kHostSurface | surfaceID);
+			to->send(vkmtl::kObjectDelete, gone.bytes);
+		}
+		m_hostSurfaces.erase(surfaceID);
+	}
 
 	// A client goes when its process lets go of it (iokitd deletes an object whose port has no senders left): what it
 	// made goes with it. The host's objects are under one connection of iokitd's for every process, which never ends,
@@ -1026,6 +1060,7 @@ public:
 	// grew mtlvk past 5 GB). Deleting an object the host doesn't have is nothing to it.
 	~ParavirtGPUClient() override
 	{
+		clients().erase(this);
 		MetalHost* to = m_hostBase ? MetalHost::shared() : nullptr;
 		if (to)
 		{
@@ -1176,11 +1211,11 @@ public:
 			{
 				uint64_t size = *(const uint64_t*) ((const uint8_t*) arguments->structureInput + 0x48);
 				uint64_t mapped = ((size ? size : 1) + 0x3fff) & ~0x3fffull;
-				uint32_t number = ++m_resources;
+				uint32_t number = newResourceNumber();
 				if (number >= kMemoryResourceLimit || !region(kMemoryResources + number, mapped))
 					return kIOReturnNoMemory;
 				const uint8_t* asked = (const uint8_t*) arguments->structureInput;
-				m_resourceInfo[number] = { *(const uint16_t*) (asked + 8), *(const uint16_t*) (asked + 10), size };
+				m_resourceInfo[number] = { *(const uint16_t*) (asked + 8), *(const uint16_t*) (asked + 10), size, 0 };
 				// (what kind of thing of Metal's the resource is, and the plugin's reference for it: 1 a buffer; 2 a
 				// texture; 6 a texture that is an IOSurface, whose ID is at +0x38 and whose description at +0x7c)
 				uint32_t kind = *(const uint32_t*) (asked + 0x58), reference = *(const uint32_t*) (asked + 0x5c);
@@ -1189,8 +1224,13 @@ public:
 				// decoded HEIF picture's planes into colors was dispatched over 0 by 0 threads, and the picture
 				// was black.)
 				if (kind == 1 || kind == 13)
+				{
 					m_buffers[reference] = number;
-				else if (kind == 6 && arguments->structureInputSize >= 0x7c + 39)
+					m_resourceInfo[number].reference = reference;
+				}
+				else if (kind == 6)
+					textureOfResource(reference, number);
+				if (kind == 6 && arguments->structureInputSize >= 0x7c + 39)
 					// (the surface's plane right after its ID: newTextureWithDescriptor:iosurface:plane:'s)
 					hostSurfaceTexture(reference, *(const uint32_t*) (asked + 0x38), *(const uint32_t*) (asked + 0x3c), asked + 0x7c);
 				if (kind == 3)
@@ -1202,6 +1242,7 @@ public:
 					for (size_t at = 0x60; at + 12 + 39 <= arguments->structureInputSize; at += 4)
 						if (*(const uint32_t*) (asked + at) == 0x34 && *(const uint32_t*) (asked + at + 4) == 0x34)
 						{
+							textureOfResource(*(const uint32_t*) (asked + at + 8), number);
 							hostPrivateTexture(*(const uint32_t*) (asked + at + 8), asked + at + 12);
 							break;
 						}
@@ -1222,6 +1263,7 @@ public:
 					const uint8_t* after = asked + 0x88 + levels * 0x24 + 8;
 					uint32_t reference = *(const uint32_t*) after;
 					m_textures[reference] = number;
+					textureOfResource(reference, number);
 					// (the first level's size and row: the memory is rounded up to whole pages and holds the other
 					// levels after it, so its size divided by the height is no stride)
 					hostTexture(reference, number, after + 4, levels > 1 ? *(const uint64_t*) (asked + 0x90) : size, *(const uint64_t*) (asked + 0x98));
@@ -1286,6 +1328,7 @@ public:
 			if (arguments->structureInput && arguments->structureInputSize >= 0x10 + 39)
 			{
 				const uint8_t* asked = (const uint8_t*) arguments->structureInput;
+				m_textureResource.erase(*(const uint32_t*) (asked + 12));
 				if (*(const uint32_t*) (asked + 4) == 0x34)
 					hostPrivateTexture(*(const uint32_t*) (asked + 12), asked + 0x10);
 			}
@@ -1301,6 +1344,8 @@ public:
 			// numbers, the four swizzle channels), which iOS draws from all the time (an sRGB view of an image, one
 			// slice of an atlas); and 0x38 a texture in a heap (the heap's reference, then the packed description):
 			// the host's own, as the heap's memory is nothing the program reads.
+			if (arguments->structureInput && arguments->structureInputSize >= 64)
+				m_textureResource.erase(*(const uint32_t*) ((const uint8_t*) arguments->structureInput + 4));
 			if (arguments->structureInput && arguments->structureInputSize >= 64 && *(const uint32_t*) ((const uint8_t*) arguments->structureInput + 8) == 0x1b)
 			{
 				const uint8_t* asked = (const uint8_t*) arguments->structureInput;
@@ -1323,6 +1368,9 @@ public:
 						m_formats[reference] = hostFormat(*(const uint16_t*) (asked + 24));
 						if (m_dims.count(parent)) m_dims[reference] = m_dims[parent];
 						m_viewOf[reference] = parent;
+						auto surface = m_surfaceOf.find(parent);
+						if (surface != m_surfaceOf.end())
+							m_surfaceOf[reference] = surface->second;
 					}
 				}
 				noteNot(reference, taken, m_hostTextures.count(parent) ? "a view the host refused" : "a view of a texture that is not there", *(const uint16_t*) (asked + 24), parent, 0);
@@ -1432,6 +1480,15 @@ public:
 			submit((uint32_t) in[0], (const uint8_t*) arguments->structureInput, arguments->structureInputSize);
 			break;
 		}
+		case kTrapBase + 1:
+			// A program frees a resource: its number (measured: one such trap for each buffer or texture let go). It was
+			// not listened to, and every buffer a program ever made kept its memory until the program's end: the
+			// simulator's Metal host, which makes them for every app, held 65 MB more after each UI test.
+			arguments->structureOutputSize = 0;
+			consumeDirtyRing();
+			if (arguments->scalarInputCount >= 1)
+				freeResource((uint32_t) in[0]);
+			break;
 		case kTrapBase + 258:
 			arguments->structureOutputSize = 0;
 			consumeDirtyRing();
@@ -1485,6 +1542,92 @@ private:
 			notify(queue, scheduled, sizeof(scheduled));
 		if (completed[0])
 			notify(queue, completed, sizeof(completed));
+	}
+
+	// A number for a new resource. A freed one is given out again, the longest free first and not at once: they run out
+	// otherwise (kMemoryResourceLimit) in a program that lives long.
+	uint32_t newResourceNumber()
+	{
+		if (m_freeResources.size() < 256 && m_resources + 1 < kMemoryResourceLimit)
+			return ++m_resources;
+		if (m_freeResources.empty())
+			return kMemoryResourceLimit;
+		uint32_t number = m_freeResources.front();
+		m_freeResources.pop_front();
+		return number;
+	}
+
+	// The texture whose reference this is goes with the resource
+	void textureOfResource(uint32_t reference, uint32_t number)
+	{
+		m_textureResource[reference] = number;
+		m_resourceInfo[number].reference = reference;
+	}
+
+	// A resource is gone: its memory here and at the host (applehost unmaps the program's), and what is over it. All that
+	// was submitted is done: submit waits for the host.
+	void freeResource(uint32_t number)
+	{
+		auto info = m_resourceInfo.find(number);
+		if (info == m_resourceInfo.end())
+			return;
+		uint32_t reference = info->second.reference;
+		// (a reference may be another's by now)
+		auto texture = m_textureResource.find(reference);
+		if (texture != m_textureResource.end() && texture->second == number)
+		{
+			forgetTextureAndViews(reference);
+			m_textureResource.erase(texture);
+		}
+		auto named = m_textures.find(reference);
+		if (named != m_textures.end() && named->second == number)
+			m_textures.erase(named);
+		auto buffer = m_buffers.find(reference);
+		if (buffer != m_buffers.end() && buffer->second == number)
+			m_buffers.erase(buffer);
+		std::vector<uint32_t> over;
+		for (auto& t : m_bufferTextures)
+			if (t.second.resource == number)
+				over.push_back(t.first);
+		for (uint32_t t : over)
+		{
+			forgetTextureAndViews(t);
+			m_bufferTextures.erase(t);
+		}
+		if (m_hostBuffers.erase(number))
+			if (MetalHost* to = host())
+			{
+				vkmtl::Writer gone;
+				gone.u64(m_hostBase | kHostBuffer | number);
+				to->send(vkmtl::kObjectDelete, gone.bytes);
+			}
+		auto memory = m_memory.find(kMemoryResources + number);
+		if (memory != m_memory.end())
+		{
+			munmap(memory->second.bytes, memory->second.size);
+			close(memory->second.fd);
+			m_memory.erase(memory);
+		}
+		// (its slot is the next one's of the number)
+		auto slots = m_memory.find(number < 256 ? (uint32_t) kMemorySecondRegion : kMemorySlots + number / 256);
+		if (slots != m_memory.end())
+			memset(slots->second.bytes + (number % 256) * 0xc0, 0, 0xc0);
+		m_resourceInfo.erase(info);
+		m_freeResources.push_back(number);
+		if (getenv("IOKITD_TRACE"))
+			fprintf(stderr, "iokitd: GPU client %p: resource %u is freed\n", this, number);
+	}
+
+	// (a view keeps its texture, so none is left of one that is gone)
+	void forgetTextureAndViews(uint32_t reference)
+	{
+		std::vector<uint32_t> views;
+		for (auto& v : m_viewOf)
+			if (v.second == reference)
+				views.push_back(v.first);
+		for (uint32_t v : views)
+			hostForgetTexture(v);
+		hostForgetTexture(reference);
 	}
 
 	SharedMemory* region(uint32_t type, size_t size)
@@ -1640,6 +1783,8 @@ private:
 		m_hostPlanar.erase(reference);
 		m_viewOf.erase(reference);
 		m_hostDrawn.erase(reference);
+		m_surfaceOf.erase(reference);
+		m_bufferTextures.erase(reference);
 	}
 
 	// The format the host keeps a texture of the GPU's own in. Apple's extended-range 10-bit formats (550, alpha
@@ -2236,6 +2381,8 @@ private:
 				m_hostPlanar[reference] = surfaceID;
 			}
 		}
+		if (taken)
+			m_surfaceOf[reference] = surfaceID;
 		noteNot(reference, taken, "over a surface, refused", d.pixelFormat, d.width, d.height);
 		if (getenv("IOKITD_TRACE"))
 			fprintf(stderr, "iokitd: GPU texture %u is surface %u (%llu by %llu, format %u, usage 0x%llx) at the host: %s\n", reference, surfaceID,
@@ -3215,12 +3362,15 @@ private:
 	std::map<uint32_t, SharedMemory> m_memory;
 	std::map<uint64_t, mach_port_t> m_notificationPorts;
 	std::map<uint32_t, uint32_t> m_queueNotifications;
-	struct ResourceInfo { uint16_t width, height; uint64_t size; };
+	struct ResourceInfo { uint16_t width, height; uint64_t size; uint32_t reference; };
 	std::map<uint32_t, ResourceInfo> m_resourceInfo;
 	std::map<uint32_t, uint32_t> m_textures; // the plugin's reference for a texture -> its resource
 	uint64_t m_hostBase = 0, m_hostCommandBuffers = 0;
 	std::map<uint32_t, bool> m_hostBuffers, m_hostTextures, m_hostFunctions, m_hostPipelines, m_hostSurfaces;
 	std::map<uint32_t, uint32_t> m_buffers; // the plugin's reference for a buffer -> its resource
+	std::map<uint32_t, uint32_t> m_textureResource; // the plugin's reference for a texture -> the resource it goes with
+	std::deque<uint32_t> m_freeResources; // the numbers of freed ones
+	std::map<uint32_t, uint32_t> m_surfaceOf; // a texture over a surface, or a view of one -> the surface
 	std::map<uint32_t, uint32_t> m_viewOf; // a texture that is a view -> the texture it is a view of
 	std::map<uint32_t, uint32_t> m_formats; // a texture at the host -> its pixel format there
 	std::map<uint32_t, uint32_t> m_samples; // ... and how many samples a pixel of it has
@@ -3242,6 +3392,12 @@ private:
 	uint32_t m_commandQueues = 0, m_notificationQueues = 0, m_resources = 0, m_sharedMemories = 0;
 	uint64_t m_resourceCursor = 0x114000;
 };
+
+static void appleSurfaceGoneAtHost(uint32_t id)
+{
+	for (ParavirtGPUClient* client : ParavirtGPUClient::clients())
+		client->surfaceGone(id);
+}
 
 const uint8_t ParavirtGPUClient::kHostCapabilities[292] = {
 	0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00,

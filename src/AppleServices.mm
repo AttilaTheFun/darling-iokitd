@@ -28,6 +28,7 @@
 #include <IOKit/IOCFSerialize.h>
 #include <mach/mach_time.h>
 #include "MetalHost.h"
+#include "PlanarPicture.h"
 #include "IOAsyncCompletion.h"
 #import <Foundation/Foundation.h>
 
@@ -2009,30 +2010,16 @@ private:
 				|| luma.offset + luma.bytesPerRow * luma.height > surface->size || chroma.offset + chroma.bytesPerRow * chroma.height > surface->size)
 				return;
 			const uint8_t* base = (const uint8_t*) surface->pixels;
-			uint64_t perRow = luma.width * 4 * element, length = perRow * luma.height;
+			PlanarPicture picture = { base + luma.offset, base + chroma.offset, luma.width, luma.height, luma.bytesPerRow,
+				chroma.width, chroma.height, chroma.bytesPerRow, element, m_formats[reference], PlanarPicture::isFullRange(surface->format) };
+			uint64_t perRow = luma.width * 4 * sizeof(uint16_t), length = perRow * luma.height;
 			vkmtl::Writer replace;
 			uint64_t region[6] = { 0, 0, 0, luma.width, luma.height, 1 };
 			replace.u64(m_hostBase | kHostTexture | reference).put(region, sizeof(region)).u32(0).u32(0).u64(perRow).u64(length).u64(length);
-			std::vector<uint8_t> row(perRow);
+			std::vector<uint16_t> row(luma.width * 4);
 			for (uint64_t y = 0; y < luma.height; y++)
 			{
-				const uint8_t* lumaRow = base + luma.offset + y * luma.bytesPerRow;
-				const uint8_t* chromaRow = base + chroma.offset + (y * chroma.height / luma.height) * chroma.bytesPerRow;
-				for (uint64_t x = 0; x < luma.width; x++)
-				{
-					uint64_t c = x * chroma.width / luma.width;
-					if (element == 1)
-					{
-						uint8_t* to = row.data() + 4 * x;
-						to[0] = chromaRow[2 * c + 1], to[1] = lumaRow[x], to[2] = chromaRow[2 * c], to[3] = 0xff;
-					}
-					else
-					{
-						uint16_t* to = (uint16_t*) (row.data() + 8 * x);
-						const uint16_t* pair = (const uint16_t*) (chromaRow + 4 * c);
-						to[0] = pair[1], to[1] = *(const uint16_t*) (lumaRow + 2 * x), to[2] = pair[0], to[3] = 0xffff;
-					}
-				}
+				picture.row(y, row.data());
 				replace.put(row.data(), perRow);
 			}
 			host()->send(vkmtl::kTextureReplace, replace.bytes);
@@ -2363,13 +2350,13 @@ private:
 		if (!taken && surface->planeCount == 2 && surface->pixels && (surface->planes[0].bytesPerElement == 1 || surface->planes[0].bytesPerElement == 2))
 		{
 			// A decoded picture or a video frame: luma in one plane, the two chromas side by side in a second,
-			// smaller one, and a format of the GPU's own for the pair (540 for 8 bits; 505 and 543 for 10), which
+			// smaller one, and a format of the GPU's own for the pair (540 and 500 for 8 bits; 543 and 505 for 10), which
 			// is no format of the host's. There it is a texture of the host's own with four components, given
-			// the surface's samples before each command buffer that draws from it (hostUpload): Cr, Y, Cb as
-			// red, green, blue, the order a GPU hands such a texture's samples to a shader in. (A decoder's
-			// output is drawn from, not into.) Without it every HEIF picture came out black.
+			// before each command buffer that draws from it (hostUpload) what a shader reads through such a
+			// format (PlanarPicture.h). (A decoder's output is drawn from, not into.) Without it every HEIF
+			// picture came out black.
 			vkmtl::TextureDescription own = d;
-			own.pixelFormat = surface->planes[0].bytesPerElement == 1 ? 70 /* RGBA8Unorm */ : 110 /* RGBA16Unorm */;
+			own.pixelFormat = 110; // RGBA16Unorm
 			own.width = surface->planes[0].width;
 			own.height = surface->planes[0].height;
 			vkmtl::Writer made;

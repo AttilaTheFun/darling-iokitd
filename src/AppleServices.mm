@@ -1109,6 +1109,43 @@ public:
 	enum : uint32_t { kMemoryFirstRegion = 1, kMemorySecondRegion = 2, kMemoryNotificationQueues = 0x100, kMemoryShared = 0x400,
 		kMemorySlots = 0x800, kMemoryResources = 0x1000, kMemoryResourceLimit = 0xf000 };
 	enum : uint32_t { kTrapBase = 0x10000 };
+	// A program with buffers over memory of its own has them kept in step by copying (juicebox's applehost, own_buffers),
+	// and copies what the GPU wrote back once the submission is answered. Told that it is done before that, the thread that
+	// waits for it read the old bytes. Such a program submits with a number of its own: kHoldDone, the number from bit 8
+	// on, and the method (0 for the trap, 29 for several at once) in the low 8 bits. What there is to say of the submission
+	// is held then until kSayDone comes with the number.
+	enum : uint32_t { kHoldDone = 0x40000000, kSayDone = 0x80000000, kHeldNumber = 0x3fffff };
+	struct HeldNotification { uint32_t submission, queue; uint64_t words[5]; };
+	std::deque<HeldNotification> m_held;
+	uint32_t m_holding = 0;
+
+	// A notification of a submission's: now, or when the program says so; in the order of the submissions
+	void notifySubmitter(uint32_t queue, const uint64_t (&words)[5])
+	{
+		if (!m_holding && m_held.empty())
+			return notify(queue, words, sizeof(words));
+		HeldNotification held = { m_holding, queue, {} };
+		memcpy(held.words, words, sizeof(words));
+		m_held.push_back(held);
+	}
+
+	// The program has copied back what this submission wrote, and with it all that was done before: everything held up to it
+	// is said. (Another thread's later submission, still to be copied, stays held.)
+	void sayDone(uint32_t submission)
+	{
+		size_t count = 0;
+		for (size_t i = 0; i < m_held.size(); i++)
+			if (m_held[i].submission == submission)
+				count = i + 1;
+		// (and what follows without a number was never to wait)
+		while (count && count < m_held.size() && !m_held[count].submission)
+			count++;
+		for (; count; count--)
+		{
+			notify(m_held.front().queue, m_held.front().words, sizeof(m_held.front().words));
+			m_held.pop_front();
+		}
+	}
 
 	void setNotificationPort(uint32_t type, mach_port_t port, uint64_t reference)
 	{
@@ -1131,6 +1168,18 @@ public:
 
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments* arguments) override
 	{
+		if (selector & kSayDone)
+		{
+			sayDone(selector >> 8 & kHeldNumber);
+			return kIOReturnSuccess;
+		}
+		if (selector & kHoldDone)
+		{
+			m_holding = selector >> 8 & kHeldNumber;
+			IOReturn held = externalMethod(selector & 0xff ? selector & 0xff : (uint32_t) kTrapBase, arguments);
+			m_holding = 0;
+			return held;
+		}
 		IOReturn result = AppleUserClient::externalMethod(selector, arguments);
 		uint8_t* out = (uint8_t*) arguments->structureOutput;
 		uint32_t room = out ? arguments->structureOutputSize : 0;
@@ -1540,9 +1589,9 @@ private:
 		uint64_t completed[5] = { *(const uint64_t*) (submitted + 0x18), now, now, 0, 0 };
 		uint32_t queue = m_queueNotifications[queueNumber];
 		if (scheduled[0])
-			notify(queue, scheduled, sizeof(scheduled));
+			notifySubmitter(queue, scheduled);
 		if (completed[0])
-			notify(queue, completed, sizeof(completed));
+			notifySubmitter(queue, completed);
 	}
 
 	// A number for a new resource. A freed one is given out again, the longest free first and not at once: they run out

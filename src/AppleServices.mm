@@ -2112,10 +2112,8 @@ private:
 			return;
 		}
 		// (what the host drew or copied into is the host's: the program's memory for it is older. A texture a compute
-		// kernel was given counts too, whether the kernel wrote it or only read it: one it only read and the program
-		// fills again by hand would go stale. Sending a drawn texture again whenever the program's memory for it had
-		// changed was tried for that, 2026-12-05, and put a black Dynamic Island over the simulator's Safari: memory
-		// changes that are no writes of the program's.)
+		// kernel was given counts too, whether the kernel wrote it or only read it. What the program fills by hand
+		// after that, it says: consumeDirtyRing.)
 		if (m_hostDrawn.count(reference))
 			return;
 		auto upload = m_hostUploads.find(reference);
@@ -2123,8 +2121,16 @@ private:
 			return;
 		// (Every level. Only the first went over until 2026-12-28: a level the program filled was black. Given all of
 		// them before, the home screen lost most of what it draws: private textures were given their memory's zeros.)
-		eachLevel(upload->second, [&](uint32_t level, uint32_t slice, const Level& l, uint8_t* bytes, uint64_t perRow, uint64_t perImage)
+		hostSendLevels(reference, upload->second, [](uint32_t, uint32_t) { return true; });
+	}
+
+	// The levels and slices of a texture that `wanted` names, from the program's memory to the host's copy
+	template <class Wanted> void hostSendLevels(uint32_t reference, const Upload& upload, Wanted wanted)
+	{
+		eachLevel(upload, [&](uint32_t level, uint32_t slice, const Level& l, uint8_t* bytes, uint64_t perRow, uint64_t perImage)
 		{
+			if (!wanted(level, slice))
+				return;
 			vkmtl::Writer replace;
 			uint64_t region[6] = { 0, 0, 0, l.width, l.height, l.depth };
 			replace.u64(m_hostBase | kHostTexture | reference).put(region, sizeof(region)).u32(level).u32(slice).u64(perRow).u64(perImage).u64(l.size);
@@ -3325,16 +3331,37 @@ private:
 		}
 	}
 
-	// The ring of dirty resources (what the program changed in a resource's memory, for the host to take over; the
-	// memory is the same here): everything in it is taken as read. Where it is read from is the first word of the
-	// piece at 0xc000 of the second region, where the program writes the first word of the piece at 0x18000.
+	// The ring of dirty resources: what the program changed in a resource's memory, for the host to take over. The
+	// memory is the same here, but a texture the host holds a copy of (m_hostUploads) and has drawn into is not sent
+	// again when it is drawn from (hostUpload): the levels the program filled since go over here.
+	// Where the ring is read from is the first word of the piece at 0xc000 of the second region, where the program
+	// writes the first word of the piece at 0x18000. Both only count up; an entry's place is its count modulo the
+	// ring's 0x555 entries, which follow that word, 24 bytes each (measured, 2026-12-28): the resource's number; 1 for
+	// a texture, 0 for a buffer; then a texture's level, 0 and its slice, or where a buffer's changed bytes start and
+	// how many they are (0: all of it), 64 bits each.
 	void consumeDirtyRing()
 	{
 		auto found = m_memory.find(kMemorySecondRegion);
 		if (found == m_memory.end())
 			return;
-		uint32_t written = __atomic_load_n((uint32_t*) (found->second.bytes + 0x18000), __ATOMIC_ACQUIRE);
-		__atomic_store_n((uint32_t*) (found->second.bytes + 0xc000), written, __ATOMIC_RELEASE);
+		const uint32_t entries = 0x555;
+		uint8_t* region = found->second.bytes;
+		uint32_t written = __atomic_load_n((uint32_t*) (region + 0x18000), __ATOMIC_ACQUIRE), read = *(uint32_t*) (region + 0xc000);
+		if (!m_hostDrawn.empty() && host() && written - read <= entries)
+			for (uint32_t at = read; at != written; at++)
+			{
+				uint32_t entry[6]; // (the program's to write: read once)
+				memcpy(entry, region + 0x18004 + at % entries * sizeof(entry), sizeof(entry));
+				if (entry[1] != 1)
+					continue;
+				for (const auto& drawn : m_hostDrawn)
+				{
+					auto upload = m_hostUploads.find(drawn.first);
+					if (upload != m_hostUploads.end() && upload->second.resource == entry[0])
+						hostSendLevels(drawn.first, upload->second, [&](uint32_t level, uint32_t slice) { return level == entry[2] && slice == entry[4]; });
+				}
+			}
+		__atomic_store_n((uint32_t*) (region + 0xc000), written, __ATOMIC_RELEASE);
 	}
 
 	// An entry for a notification queue (an IODataQueue: its size, where it is read from, where it is written to,

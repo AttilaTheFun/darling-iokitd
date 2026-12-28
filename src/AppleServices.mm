@@ -1314,9 +1314,17 @@ public:
 					uint32_t reference = *(const uint32_t*) after;
 					m_textures[reference] = number;
 					textureOfResource(reference, number);
-					// (the first level's size and row: the memory is rounded up to whole pages and holds the other
-					// levels after it, so its size divided by the height is no stride)
-					hostTexture(reference, number, after + 4, levels > 1 ? *(const uint64_t*) (asked + 0x90) : size, *(const uint64_t*) (asked + 0x98));
+					// (each level's place, size and row; a slice of an array or face of a cube holds all its levels, and
+					// +0x7c says how far one slice is from the next)
+					std::vector<Level> places(levels);
+					for (size_t l = 0; l < levels; l++)
+					{
+						const uint8_t* record = asked + 0x88 + l * 0x24;
+						const uint64_t* sizes = (const uint64_t*) record;
+						const uint32_t* extent = (const uint32_t*) (record + 24);
+						places[l] = { sizes[0], sizes[1], sizes[2], extent[0], extent[1], extent[2] ? extent[2] : 1 };
+					}
+					hostTexture(reference, number, after + 4, levels > 1 ? places[0].size : size, places[0].stride, places, *(const uint64_t*) (asked + 0x7c));
 					if (getenv("IOKITD_TRACE"))
 						fprintf(stderr, "iokitd: GPU client %p: texture %u is resource %u: type %u, format %u, usage 0x%x, %u by %u, %zu level(s)\n", this, reference, number, after[4] & 0xf,
 							*(const uint16_t*) (after + 5), *(const uint32_t*) (after + 7), *(const uint32_t*) (after + 11), *(const uint32_t*) (after + 15), levels);
@@ -1746,6 +1754,12 @@ private:
 		return true;
 	}
 
+	// One mipmap level of a texture in the program's memory: where it starts in its slice, its size, the bytes to a row
+	struct Level { uint64_t start, size, stride; uint32_t width, height, depth; };
+	// A texture the host holds a copy of: the resource whose memory has the program's bytes, where they are in it, and
+	// which of them the host has yet to be given (a flag for each level of each slice)
+	struct Upload { uint32_t resource, slices; uint64_t slicePitch; std::vector<Level> levels; std::vector<bool> changed; };
+
 	// The plugin's packed description of a texture, as the host's
 	static vkmtl::TextureDescription described(const uint8_t* packed)
 	{
@@ -1754,7 +1768,11 @@ private:
 		d.pixelFormat = *(const uint16_t*) (packed + 1);
 		// (the uses Metal's public ones are; and every texture one that can be drawn into: the program draws into
 		// textures it made for uses of the GPU family's own, which say so in bits the host does not know)
-		d.usage = (*(const uint32_t*) (packed + 3) & 0x1f) | 4;
+		d.usage = *(const uint32_t*) (packed + 3) & 0x1f;
+		// (nothing draws into the compressed formats, 130 to 236, nor the packed video ones after them; and a host
+		// asked for such a texture to draw into makes none: an ASTC picture was transparent)
+		if (d.pixelFormat < 130 || d.pixelFormat > 241)
+			d.usage |= 4;
 		// (... and one with usage bit 16 one a shader may write: what CoreAnimation gives the textures its imageblock
 		// kernels write slices into (usage 0x10005, no MTLTextureUsageShaderWrite: an Apple GPU stores an imageblock
 		// as it stores a render target). A host that is no such GPU writes a slice as a shader's write, into a
@@ -1771,7 +1789,8 @@ private:
 		return d;
 	}
 
-	void hostTexture(uint32_t reference, uint32_t number, const uint8_t* packed, uint64_t bytes, uint64_t stride)
+	void hostTexture(uint32_t reference, uint32_t number, const uint8_t* packed, uint64_t bytes, uint64_t stride,
+		const std::vector<Level>& levels, uint64_t slicePitch)
 	{
 		if (!hostBuffer(number))
 		{
@@ -1782,8 +1801,8 @@ private:
 		vkmtl::TextureDescription d = described(packed);
 		// (A texture with mipmap levels is one of the host's own, with all its levels: the program fills the others
 		// by blits and by generateMipmaps, which are done there, and copies out of them (a picture's average color
-		// is its smallest level). Its first level is given the memory's bytes, as below, until something is drawn
-		// or copied into the texture at the host.)
+		// is its smallest level). It is given the memory's bytes, as below, until something is drawn or copied into
+		// the texture at the host.)
 		std::vector<uint8_t> answer;
 		bool taken = false;
 		if (d.textureType == 2 && d.mipmapLevelCount <= 1)
@@ -1803,8 +1822,14 @@ private:
 			// (a depth or stencil texture is never given bytes: nothing copies into one, and the program has none; nor
 			// a multisample one, whose samples no program reads or writes: asked for them after a pass that resolves,
 			// the host said "bytes are not copied to or from this texture", a dozen times a boot)
-			if (taken && !formatHasDepth(d.pixelFormat) && !formatHasStencil(d.pixelFormat) && d.sampleCount <= 1)
-				m_hostUploads[reference] = { number, d.width, d.height, d.depth, bytes, stride };
+			// (nor a private one, whose memory no program writes or reads: the resource options' storage mode, after the
+			// array length. Its memory is zeros, which must not go over what the GPU made.)
+			bool isPrivate = (packed[0x19] >> 4 & 0xf) == 2;
+			if (taken && !isPrivate && !formatHasDepth(d.pixelFormat) && !formatHasStencil(d.pixelFormat) && d.sampleCount <= 1)
+			{
+				uint32_t slices = (d.arrayLength ? d.arrayLength : 1) * (d.textureType == 5 || d.textureType == 6 ? 6 : 1); // (a cube's faces)
+				m_hostUploads[reference] = { number, slices, slicePitch, levels, std::vector<bool>(slices * levels.size(), true) };
+			}
 		}
 		if (taken)
 			m_hostTextures[reference] = true;
@@ -1832,7 +1857,6 @@ private:
 		m_hostUploads.erase(reference);
 		m_hostPlanar.erase(reference);
 		m_viewOf.erase(reference);
-		m_hostDrawn.erase(reference);
 		m_surfaceOf.erase(reference);
 		m_bufferTextures.erase(reference);
 	}
@@ -1920,9 +1944,12 @@ private:
 				break;
 			reference = view->second;
 		}
-		if (m_hostUploads.count(reference))
+		auto upload = m_hostUploads.find(reference);
+		if (upload != m_hostUploads.end())
 		{
-			m_hostDrawn[reference] = true;
+			// (what the program filled before this is there already. A texture it never filled is not given its memory's
+			// zeros after this.)
+			upload->second.changed.assign(upload->second.changed.size(), false);
 			m_hostDrawnNow.insert(reference);
 		}
 	}
@@ -1990,8 +2017,26 @@ private:
 		}
 	}
 
-	// What the host drew into a texture of its own that the program has memory for (one with mipmap levels, a 3D
-	// one: see hostTexture), brought back to that memory once the command buffer is done: its first level. A
+	// Calls `each` with every level of every slice of a texture the host holds a copy of (hostTexture) that is whole in
+	// its memory: the level, the slice, where its bytes are, how many, and how many to a row and to an image
+	template <class Each> void eachLevel(const Upload& upload, Each each)
+	{
+		auto memory = m_memory.find(kMemoryResources + upload.resource);
+		if (memory == m_memory.end())
+			return;
+		for (uint32_t slice = 0; slice < upload.slices; slice++)
+			for (uint32_t level = 0; level < upload.levels.size(); level++)
+			{
+				const Level& l = upload.levels[level];
+				uint64_t start = slice * upload.slicePitch + l.start, perImage = l.size / l.depth;
+				if (!l.width || !l.height || !l.size || start > memory->second.size || l.size > memory->second.size - start)
+					continue;
+				each(level, slice, l, (uint8_t*) memory->second.bytes + start, l.stride ? l.stride : perImage / l.height, perImage);
+			}
+	}
+
+	// What the host drew into a texture of its own that the program has memory for (one with mipmap levels, an array, a
+	// 3D one: see hostTexture), brought back to that memory once the command buffer is done, every level and slice. A
 	// program reads such a texture there (getBytes), and read zeros: the simulator's icon service draws an icon,
 	// reads it back, finds "a fully transparent image" and puts the placeholder grid in its place.
 	void hostDownloadDrawn()
@@ -2003,27 +2048,22 @@ private:
 			auto upload = m_hostUploads.find(reference);
 			if (upload == m_hostUploads.end() || !host())
 				continue;
-			auto memory = m_memory.find(kMemoryResources + upload->second.resource);
-			if (memory == m_memory.end())
-				continue;
-			const Upload& u = upload->second;
-			uint64_t depth = u.depth ? u.depth : 1;
-			if (!u.width || !u.height || depth != 1)
-				continue;
-			// (without a stride of its own, the first level's rows are packed: the levels after it follow in the memory)
-			uint64_t perRow = u.stride ? u.stride : u.width * formatBytesPerPixel(m_formats[reference]), length = perRow * u.height;
-			if (!perRow || length > memory->second.size)
-				continue;
-			vkmtl::Writer get;
-			uint64_t region[6] = { 0, 0, 0, u.width, u.height, 1 };
-			get.u64(m_hostBase | kHostTexture | reference).put(region, sizeof(region)).u32(0).u32(0).u64(perRow).u64(length).u64(length);
-			std::vector<uint8_t> answer;
-			bool got = host()->call(vkmtl::kTextureGetBytes, get.bytes, &answer) && answer.size() >= 16 + length && *(const int32_t*) answer.data() == 0;
-			if (got)
-				memcpy(memory->second.bytes, answer.data() + 16, length);
+			uint32_t got = 0, all = 0;
+			eachLevel(upload->second, [&](uint32_t level, uint32_t slice, const Level& l, uint8_t* bytes, uint64_t perRow, uint64_t perImage)
+			{
+				vkmtl::Writer get;
+				uint64_t region[6] = { 0, 0, 0, l.width, l.height, l.depth };
+				get.u64(m_hostBase | kHostTexture | reference).put(region, sizeof(region)).u32(level).u32(slice).u64(perRow).u64(perImage).u64(l.size);
+				std::vector<uint8_t> answer;
+				all++;
+				if (host()->call(vkmtl::kTextureGetBytes, get.bytes, &answer) && answer.size() >= 16 + l.size && *(const int32_t*) answer.data() == 0)
+				{
+					memcpy(bytes, answer.data() + 16, l.size);
+					got++;
+				}
+			});
 			if (getenv("IOKITD_TRACE"))
-				fprintf(stderr, "iokitd: GPU texture %u (%llu by %llu), drawn at the host: %s\n", reference, (unsigned long long) u.width,
-					(unsigned long long) u.height, got ? "brought back to the program's memory" : "not read back");
+				fprintf(stderr, "iokitd: GPU texture %u, drawn at the host: %u of %u levels brought back to the program's memory\n", reference, got, all);
 		}
 	}
 
@@ -2074,38 +2114,26 @@ private:
 			host()->send(vkmtl::kTextureReplace, replace.bytes);
 			return;
 		}
-		// (what the host drew or copied into is the host's: the program's memory for it is older. A texture a compute
-		// kernel was given counts too, whether the kernel wrote it or only read it: one it only read and the program
-		// fills again by hand would go stale. Sending a drawn texture again whenever the program's memory for it had
-		// changed was tried for that, 2026-12-05, and put a black Dynamic Island over the simulator's Safari: memory
-		// changes that are no writes of the program's.)
-		if (m_hostDrawn.count(reference))
+		// (Every level, but each only once until the program changes it again: consumeDirtyRing. What the host drew or
+		// copied into is the host's, hostDrawnInto. Until 2026-12-28 only the first level went over, before every
+		// command buffer that drew from the texture: a level the program filled was black, and what it filled by hand
+		// after the GPU had drawn into the texture never arrived. Given all levels each time before that, the home
+		// screen lost most of what it draws: private textures were given their memory's zeros.)
+		auto found = m_hostUploads.find(reference);
+		if (found == m_hostUploads.end())
 			return;
-		auto upload = m_hostUploads.find(reference);
-		if (upload == m_hostUploads.end())
-			return;
-		auto memory = m_memory.find(kMemoryResources + upload->second.resource);
-		if (memory == m_memory.end())
-			return;
-		const Upload& u = upload->second;
-		uint64_t length = u.bytes < memory->second.size ? u.bytes : memory->second.size;
-		uint64_t region[6] = { 0, 0, 0, u.width, u.height, u.depth ? u.depth : 1 };
-		uint64_t perImage = region[5] ? length / region[5] : length, perRow = u.stride ? u.stride : u.height ? perImage / u.height : perImage;
-		if (u.stride && u.height)
+		Upload& upload = found->second;
+		eachLevel(upload, [&](uint32_t level, uint32_t slice, const Level& l, uint8_t* bytes, uint64_t perRow, uint64_t perImage)
 		{
-			// (as much as the rows take, of the pages the memory is)
-			perImage = u.stride * u.height;
-			if (perImage * region[5] < length)
-				length = perImage * region[5];
-		}
-		vkmtl::Writer replace;
-		replace.u64(m_hostBase | kHostTexture | reference).put(region, sizeof(region)).u32(0).u32(0).u64(perRow).u64(perImage).u64(length);
-		replace.put(memory->second.bytes, length);
-		host()->send(vkmtl::kTextureReplace, replace.bytes);
-		// (Only the first level: the smaller ones are zeros in the program's memory when the GPU generates them, and
-		// given to the host they made what is drawn small black, the whole home screen. Tried also with only the
-		// levels that hold something: the home screen still lost most of what it draws. Left to generateMipmaps
-		// and to the copies between textures, which are done at the host.)
+			if (!upload.changed[slice * upload.levels.size() + level])
+				return;
+			vkmtl::Writer replace;
+			uint64_t region[6] = { 0, 0, 0, l.width, l.height, l.depth };
+			replace.u64(m_hostBase | kHostTexture | reference).put(region, sizeof(region)).u32(level).u32(slice).u64(perRow).u64(perImage).u64(l.size);
+			replace.put(bytes, l.size);
+			host()->send(vkmtl::kTextureReplace, replace.bytes);
+		});
+		upload.changed.assign(upload.changed.size(), false);
 	}
 
 	enum : uint64_t { kHostLibrary = 5ull << 32, kHostFunction = 6ull << 32, kHostPipeline = 7ull << 32 };
@@ -2278,10 +2306,15 @@ private:
 		vkmtl::Sampler sampler = {};
 		sampler.minFilter = packed & 3;
 		sampler.magFilter = (packed >> 2) & 3;
-		sampler.mipFilter = (packed >> 4) & 3;
+		// (measured, 2026-12-28, one public property changed at a time. The mip filter was read from bits 4 and 5, where
+		// it never is: a texture seen from far was always sampled from its first level)
+		sampler.lodAverage = (packed >> 4) & 1;
+		sampler.compareFunction = (packed >> 5) & 7;
 		sampler.sAddress = (packed >> 8) & 7;
 		sampler.tAddress = (packed >> 12) & 7;
 		sampler.rAddress = (packed >> 16) & 7;
+		sampler.borderColor = (packed >> 20) & 3;
+		sampler.mipFilter = (packed >> 24) & 3;
 		sampler.maxAnisotropy = (packed >> 26) & 31;
 		sampler.normalized = (packed >> 31) & 1;
 		sampler.lodMinClamp = lodMin;
@@ -3295,16 +3328,43 @@ private:
 		}
 	}
 
-	// The ring of dirty resources (what the program changed in a resource's memory, for the host to take over; the
-	// memory is the same here): everything in it is taken as read. Where it is read from is the first word of the
-	// piece at 0xc000 of the second region, where the program writes the first word of the piece at 0x18000.
+	// The ring of dirty resources: what the program changed in a resource's memory, for the host to take over. The
+	// memory is the same here, but a texture the host holds a copy of (m_hostUploads) is given what changed, before any
+	// command that comes after it (hostUpload).
+	// Where the ring is read from is the first word of the piece at 0xc000 of the second region, where the program
+	// writes the first word of the piece at 0x18000. Both only count up; an entry's place is its count modulo the
+	// ring's 0x555 entries, which follow that word, 24 bytes each (measured, 2026-12-28): the resource's number; 1 for
+	// a texture, 0 for a buffer; then a texture's level, 0 and its slice, or where a buffer's changed bytes start and
+	// how many they are (0: all of it), 64 bits each.
 	void consumeDirtyRing()
 	{
 		auto found = m_memory.find(kMemorySecondRegion);
 		if (found == m_memory.end())
 			return;
-		uint32_t written = __atomic_load_n((uint32_t*) (found->second.bytes + 0x18000), __ATOMIC_ACQUIRE);
-		__atomic_store_n((uint32_t*) (found->second.bytes + 0xc000), written, __ATOMIC_RELEASE);
+		const uint32_t entries = 0x555;
+		uint8_t* region = found->second.bytes;
+		uint32_t written = __atomic_load_n((uint32_t*) (region + 0x18000), __ATOMIC_ACQUIRE), read = *(uint32_t*) (region + 0xc000);
+		if (!m_hostUploads.empty() && written - read <= entries)
+		{
+			std::set<uint32_t> filled;
+			for (uint32_t at = read; at != written; at++)
+			{
+				uint32_t entry[6]; // (the program's to write: read once)
+				memcpy(entry, region + 0x18004 + at % entries * sizeof(entry), sizeof(entry));
+				if (entry[1] != 1)
+					continue;
+				for (auto& [reference, upload] : m_hostUploads)
+					if (upload.resource == entry[0] && entry[2] < upload.levels.size() && entry[4] < upload.slices)
+					{
+						upload.changed[entry[4] * upload.levels.size() + entry[2]] = true;
+						filled.insert(reference);
+					}
+			}
+			if (host())
+				for (uint32_t reference : filled)
+					hostUpload(reference);
+		}
+		__atomic_store_n((uint32_t*) (region + 0xc000), written, __ATOMIC_RELEASE);
 	}
 
 	// An entry for a notification queue (an IODataQueue: its size, where it is read from, where it is written to,
@@ -3414,11 +3474,9 @@ private:
 	std::vector<uint32_t> m_passTargets; // (IOKITD_DUMP_PASSES) what the passes of the command buffer being run draw into
 	std::map<uint32_t, std::string> m_whyNot; // (for the trace) a texture that is not at the host: what became of it
 	std::map<uint32_t, ComputeLimits> m_computeLimits; // a compute pipeline at the host: what it can do
-	struct Upload { uint32_t resource; uint64_t width, height, depth, bytes, stride; };
 	std::map<uint32_t, Upload> m_hostUploads;
 	std::map<uint32_t, uint32_t> m_hostPlanar; // a texture of a two-plane surface: the surface
 	int m_hostExtended = -1; // whether the host has Apple's extended-range formats: not asked yet, no, yes (hostFormat)
-	std::map<uint32_t, bool> m_hostDrawn; // a texture with uploads that the host has since drawn or copied into
 	std::set<uint32_t> m_hostDrawnNow; // ... in the command buffer being run: brought back to the program when it is done
 	struct BufferTexture { uint32_t resource; uint64_t offset, length; };
 	std::map<uint32_t, BufferTexture> m_bufferTextures; // (for the trace: where a texture over a buffer has its bytes)

@@ -1756,8 +1756,9 @@ private:
 
 	// One mipmap level of a texture in the program's memory: where it starts in its slice, its size, the bytes to a row
 	struct Level { uint64_t start, size, stride; uint32_t width, height, depth; };
-	// A texture the host holds a copy of: the resource whose memory has the program's bytes, and where they are in it
-	struct Upload { uint32_t resource, slices; uint64_t slicePitch; std::vector<Level> levels; };
+	// A texture the host holds a copy of: the resource whose memory has the program's bytes, where they are in it, and
+	// which of them the host has yet to be given (a flag for each level of each slice)
+	struct Upload { uint32_t resource, slices; uint64_t slicePitch; std::vector<Level> levels; std::vector<bool> changed; };
 
 	// The plugin's packed description of a texture, as the host's
 	static vkmtl::TextureDescription described(const uint8_t* packed)
@@ -1827,7 +1828,7 @@ private:
 			if (taken && !isPrivate && !formatHasDepth(d.pixelFormat) && !formatHasStencil(d.pixelFormat) && d.sampleCount <= 1)
 			{
 				uint32_t slices = (d.arrayLength ? d.arrayLength : 1) * (d.textureType == 5 || d.textureType == 6 ? 6 : 1); // (a cube's faces)
-				m_hostUploads[reference] = { number, slices, slicePitch, levels };
+				m_hostUploads[reference] = { number, slices, slicePitch, levels, std::vector<bool>(slices * levels.size(), true) };
 			}
 		}
 		if (taken)
@@ -1856,7 +1857,6 @@ private:
 		m_hostUploads.erase(reference);
 		m_hostPlanar.erase(reference);
 		m_viewOf.erase(reference);
-		m_hostDrawn.erase(reference);
 		m_surfaceOf.erase(reference);
 		m_bufferTextures.erase(reference);
 	}
@@ -1944,9 +1944,12 @@ private:
 				break;
 			reference = view->second;
 		}
-		if (m_hostUploads.count(reference))
+		auto upload = m_hostUploads.find(reference);
+		if (upload != m_hostUploads.end())
 		{
-			m_hostDrawn[reference] = true;
+			// (what the program filled before this is there already. A texture it never filled is not given its memory's
+			// zeros after this.)
+			upload->second.changed.assign(upload->second.changed.size(), false);
 			m_hostDrawnNow.insert(reference);
 		}
 	}
@@ -2111,25 +2114,18 @@ private:
 			host()->send(vkmtl::kTextureReplace, replace.bytes);
 			return;
 		}
-		// (what the host drew or copied into is the host's: the program's memory for it is older. A texture a compute
-		// kernel was given counts too, whether the kernel wrote it or only read it. What the program fills by hand
-		// after that, it says: consumeDirtyRing.)
-		if (m_hostDrawn.count(reference))
+		// (Every level, but each only once until the program changes it again: consumeDirtyRing. What the host drew or
+		// copied into is the host's, hostDrawnInto. Until 2026-12-28 only the first level went over, before every
+		// command buffer that drew from the texture: a level the program filled was black, and what it filled by hand
+		// after the GPU had drawn into the texture never arrived. Given all levels each time before that, the home
+		// screen lost most of what it draws: private textures were given their memory's zeros.)
+		auto found = m_hostUploads.find(reference);
+		if (found == m_hostUploads.end())
 			return;
-		auto upload = m_hostUploads.find(reference);
-		if (upload == m_hostUploads.end())
-			return;
-		// (Every level. Only the first went over until 2026-12-28: a level the program filled was black. Given all of
-		// them before, the home screen lost most of what it draws: private textures were given their memory's zeros.)
-		hostSendLevels(reference, upload->second, [](uint32_t, uint32_t) { return true; });
-	}
-
-	// The levels and slices of a texture that `wanted` names, from the program's memory to the host's copy
-	template <class Wanted> void hostSendLevels(uint32_t reference, const Upload& upload, Wanted wanted)
-	{
+		Upload& upload = found->second;
 		eachLevel(upload, [&](uint32_t level, uint32_t slice, const Level& l, uint8_t* bytes, uint64_t perRow, uint64_t perImage)
 		{
-			if (!wanted(level, slice))
+			if (!upload.changed[slice * upload.levels.size() + level])
 				return;
 			vkmtl::Writer replace;
 			uint64_t region[6] = { 0, 0, 0, l.width, l.height, l.depth };
@@ -2137,6 +2133,7 @@ private:
 			replace.put(bytes, l.size);
 			host()->send(vkmtl::kTextureReplace, replace.bytes);
 		});
+		upload.changed.assign(upload.changed.size(), false);
 	}
 
 	enum : uint64_t { kHostLibrary = 5ull << 32, kHostFunction = 6ull << 32, kHostPipeline = 7ull << 32 };
@@ -3332,8 +3329,8 @@ private:
 	}
 
 	// The ring of dirty resources: what the program changed in a resource's memory, for the host to take over. The
-	// memory is the same here, but a texture the host holds a copy of (m_hostUploads) and has drawn into is not sent
-	// again when it is drawn from (hostUpload): the levels the program filled since go over here.
+	// memory is the same here, but a texture the host holds a copy of (m_hostUploads) is given what changed, before any
+	// command that comes after it (hostUpload).
 	// Where the ring is read from is the first word of the piece at 0xc000 of the second region, where the program
 	// writes the first word of the piece at 0x18000. Both only count up; an entry's place is its count modulo the
 	// ring's 0x555 entries, which follow that word, 24 bytes each (measured, 2026-12-28): the resource's number; 1 for
@@ -3347,20 +3344,26 @@ private:
 		const uint32_t entries = 0x555;
 		uint8_t* region = found->second.bytes;
 		uint32_t written = __atomic_load_n((uint32_t*) (region + 0x18000), __ATOMIC_ACQUIRE), read = *(uint32_t*) (region + 0xc000);
-		if (!m_hostDrawn.empty() && host() && written - read <= entries)
+		if (!m_hostUploads.empty() && written - read <= entries)
+		{
+			std::set<uint32_t> filled;
 			for (uint32_t at = read; at != written; at++)
 			{
 				uint32_t entry[6]; // (the program's to write: read once)
 				memcpy(entry, region + 0x18004 + at % entries * sizeof(entry), sizeof(entry));
 				if (entry[1] != 1)
 					continue;
-				for (const auto& drawn : m_hostDrawn)
-				{
-					auto upload = m_hostUploads.find(drawn.first);
-					if (upload != m_hostUploads.end() && upload->second.resource == entry[0])
-						hostSendLevels(drawn.first, upload->second, [&](uint32_t level, uint32_t slice) { return level == entry[2] && slice == entry[4]; });
-				}
+				for (auto& [reference, upload] : m_hostUploads)
+					if (upload.resource == entry[0] && entry[2] < upload.levels.size() && entry[4] < upload.slices)
+					{
+						upload.changed[entry[4] * upload.levels.size() + entry[2]] = true;
+						filled.insert(reference);
+					}
 			}
+			if (host())
+				for (uint32_t reference : filled)
+					hostUpload(reference);
+		}
 		__atomic_store_n((uint32_t*) (region + 0xc000), written, __ATOMIC_RELEASE);
 	}
 
@@ -3474,7 +3477,6 @@ private:
 	std::map<uint32_t, Upload> m_hostUploads;
 	std::map<uint32_t, uint32_t> m_hostPlanar; // a texture of a two-plane surface: the surface
 	int m_hostExtended = -1; // whether the host has Apple's extended-range formats: not asked yet, no, yes (hostFormat)
-	std::map<uint32_t, bool> m_hostDrawn; // a texture with uploads that the host has since drawn or copied into
 	std::set<uint32_t> m_hostDrawnNow; // ... in the command buffer being run: brought back to the program when it is done
 	struct BufferTexture { uint32_t resource; uint64_t offset, length; };
 	std::map<uint32_t, BufferTexture> m_bufferTextures; // (for the trace: where a texture over a buffer has its bytes)

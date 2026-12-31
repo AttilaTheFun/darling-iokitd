@@ -22,6 +22,7 @@
 #include <IOKit/IOReturn.h>
 #include <IOKit/OSMessageNotification.h>
 #include <cstring>
+#include <cstddef>
 
 extern "C" {
 #include "iokitmig32Server.h"
@@ -34,11 +35,35 @@ boolean_t iokit_server(mach_msg_header_t* request, mach_msg_header_t* reply);
 
 boolean_t iokitDispatch(mach_msg_header_t* request, mach_msg_header_t* reply)
 {
-	if (iokit32_server(request, reply))
-		return TRUE;
-	if (iokitdarling_server(request, reply))
-		return TRUE;
-	return iokit_server(request, reply);
+	g_iokitReplyPort = request->msgh_remote_port;
+	return iokit32_server(request, reply) || iokitdarling_server(request, reply) || iokit_server(request, reply);
+}
+
+mach_port_t g_iokitReplyPort;
+
+IOReturn iokitSendMethodReply(mach_port_t port, IOReturn result, const void* structure, uint32_t structureSize)
+{
+	// (as MIG packs it: the array takes the room it needs, the counts follow)
+	struct Reply { mach_msg_header_t head; NDR_record_t ndr; kern_return_t result; uint32_t structureCount; char rest[4096 + 16]; } reply;
+	if (structureSize > 4096)
+		return kIOReturnBadArgument;
+	std::memset(&reply, 0, sizeof(reply));
+	uint32_t room = (structureSize + 3) & ~3u;
+	reply.head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+	reply.head.msgh_remote_port = port;
+	reply.head.msgh_id = 2865 + 100; // io_connect_method's reply
+	reply.head.msgh_size = result == kIOReturnSuccess ? offsetof(Reply, rest) + room + 4 /* no scalars */ + 8 /* nothing out of line */ : offsetof(Reply, structureCount);
+	reply.ndr = NDR_record;
+	reply.result = result;
+	if (result == kIOReturnSuccess)
+	{
+		reply.structureCount = structureSize;
+		std::memcpy(reply.rest, structure, structureSize);
+	}
+	kern_return_t kr = mach_msg(&reply.head, MACH_SEND_MSG | MACH_SEND_TIMEOUT, reply.head.msgh_size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+	if (kr != KERN_SUCCESS)
+		mach_msg_destroy(&reply.head);
+	return kr;
 }
 
 kern_return_t is32_io_service_add_notification_bin

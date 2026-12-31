@@ -40,6 +40,8 @@ public:
 	// IOServiceOpen(). On success, *client holds the reference that is
 	// handed over to the caller.
 	virtual IOReturn newUserClient(uint32_t type, IOUserClient** client);
+	// The same, for one that needs the client's task; the right stays the caller's.
+	virtual IOReturn newUserClientForTask(task_t task, uint32_t type, IOUserClient** client) { return newUserClient(type, client); }
 
 	// IOServiceAddInterestNotification(). Services opt in per interest type.
 	virtual bool acceptsInterest(const char* type);

@@ -30,6 +30,11 @@ extern "C" {
 // the 32-bit subsystem (iokitmig32.defs); everything else by the 64-bit one.
 boolean_t iokitDispatch(mach_msg_header_t* request, mach_msg_header_t* reply);
 
+// An external method that can't answer yet returns MIG_NO_REPLY and keeps this port, a send-once right, which is the current
+// request's; iokitSendMethodReply() answers there later (without scalars), or says why not, and takes the right.
+extern mach_port_t g_iokitReplyPort;
+kern_return_t iokitSendMethodReply(mach_port_t port, kern_return_t result, const void* structure, uint32_t structureSize);
+
 #ifdef __cplusplus
 }
 #endif

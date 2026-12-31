@@ -77,6 +77,8 @@ set(iokitd_sources
 	src/LogindSleep.c
 	src/IOSurfaceRoot.mm
 	src/AppleServices.mm
+	src/DiskImages.mm
+	src/DiskPartitions.cpp
 	src/IOSurface.mm
 	src/IOUserClient.mm
 	src/IOInterestNotification.mm

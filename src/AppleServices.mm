@@ -3509,6 +3509,26 @@ const uint8_t ParavirtGPUClient::kHostCapabilities[292] = {
 	0x01, 0x01, 0x01, 0x00,
 };
 
+// The kernel's part of file systems that run in a process (FSKit). Its daemon, fskitd, registers the port it is asked at and
+// ends without this; who asks fskitd for the installed ones then waits for ever (storagekitd, and with it `diskutil list`).
+// Nothing is asked of it: no such file system is mounted here.
+class ProcessFileSystemsClient : public AppleUserClient
+{
+public:
+	ProcessFileSystemsClient(uint32_t type) : AppleUserClient("com_apple_filesystems_lifs", type, 0, nullptr) {}
+	~ProcessFileSystemsClient() override { setNotificationPort(MACH_PORT_NULL); }
+
+	void setNotificationPort(mach_port_t port)
+	{
+		if (MACH_PORT_VALID(m_port))
+			mach_port_deallocate(mach_task_self(), m_port);
+		m_port = port;
+	}
+
+private:
+	mach_port_t m_port = MACH_PORT_NULL;
+};
+
 // IOConnectSetNotificationPort (Darling's iokitd has only a stub of it; install.sh renames that one)
 extern "C" kern_return_t is_io_connect_set_notification_port_64(mach_port_t connection, uint32_t type, mach_port_t port,
 	io_user_reference_t reference)
@@ -3516,13 +3536,16 @@ extern "C" kern_return_t is_io_connect_set_notification_port_64(mach_port_t conn
 	IOObject* object = IOObject::lookup(connection);
 	bool display = object && strcmp(object->className(), "AppleParavirtDisplayUserClient") == 0;
 	bool gpu = object && strcmp(object->className(), "AppleParavirtGPUUserClient") == 0;
+	bool fileSystems = object && strcmp(object->className(), "com_apple_filesystems_lifsUserClient") == 0;
 	if (getenv("IOKITD_TRACE"))
 		fprintf(stderr, "iokitd: %s notification port 0x%x for type %u, reference 0x%llx%s\n", object ? object->className() : "?",
-			port, type, (unsigned long long) reference, display || gpu ? "" : ": not supported");
+			port, type, (unsigned long long) reference, display || gpu || fileSystems ? "" : ": not supported");
 	if (display)
 		static_cast<ParavirtDisplayClient*>(object)->setNotificationPort(type, port, reference);
 	else if (gpu)
 		static_cast<ParavirtGPUClient*>(object)->setNotificationPort(type, port, reference);
+	else if (fileSystems)
+		static_cast<ProcessFileSystemsClient*>(object)->setNotificationPort(port);
 	else
 		return KERN_NOT_SUPPORTED;
 	return KERN_SUCCESS;
@@ -3586,6 +3609,8 @@ static void initEventGlobals(void* memory, size_t size)
 		globals->lleq[i].next = (i + 1) % LLEQSIZE;
 }
 
+void registerDiskImages(ServiceRegistry* registry, IORegistryEntry* resources);
+
 void registerAppleServices(ServiceRegistry* registry)
 {
 	static AppleService* hidSystem = new AppleService("IOHIDSystem", @{
@@ -3617,6 +3642,7 @@ void registerAppleServices(ServiceRegistry* registry)
 	resources->registerInPlane(kIOServicePlane, "IOResources", IORegistryEntry::root());
 	registry->registerService(hidSystem);
 	hidSystem->registerInPlane(kIOServicePlane, "IOHIDSystem", resources);
+	registerDiskImages(registry, resources);
 
 	// The device tree of a virtual Mac, as far as WindowServer reads it when it starts (IODeviceTree:/product,
 	// /arm-io and its children): the values a VirtualMac2,1 has. Device-tree values are bytes; a string carries
@@ -3952,6 +3978,11 @@ void registerAppleServices(ServiceRegistry* registry)
 	surfaces->makeClient = [](uint32_t type) -> IOUserClient* { return new AppleSurfaceClient(type); };
 	registry->registerService(surfaces);
 	surfaces->registerInPlane(kIOServicePlane, "IOSurfaceRoot", resources);
+
+	static AppleService* fileSystems = new AppleService("com_apple_filesystems_lifs", @{ @"IOClass": @"com_apple_filesystems_lifs", @"IOMatchCategory": @"com_apple_filesystems_lifs" });
+	fileSystems->makeClient = [](uint32_t type) -> IOUserClient* { return new ProcessFileSystemsClient(type); };
+	registry->registerService(fileSystems);
+	fileSystems->registerInPlane(kIOServicePlane, "com_apple_filesystems_lifs", resources);
 
 	// Stand-ins by name (IOKITD_STAND_INS, separated by commas): services that only have to be there, each with a
 	// connection that takes every call. The list is the LaunchDaemon's (make-root.sh), with the reason for each.

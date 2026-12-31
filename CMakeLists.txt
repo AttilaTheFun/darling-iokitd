@@ -79,6 +79,8 @@ set(iokitd_sources
 	src/AppleServices.mm
 	src/DiskImages.mm
 	src/DiskPartitions.cpp
+	src/KeyStore.mm
+	src/ProgramRights.mm
 	src/IOSurface.mm
 	src/IOUserClient.mm
 	src/IOInterestNotification.mm

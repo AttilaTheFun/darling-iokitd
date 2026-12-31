@@ -7,6 +7,7 @@
 #include <IOKit/IOReturn.h>
 #include <sstream>
 #include "IOIterator.h"
+#include <set>
 extern "C" {
 #include "iokitmigServer.h"
 }
@@ -231,46 +232,146 @@ kern_return_t is_io_registry_entry_get_path
 	return kIOReturnSuccess;
 }
 
-static void addEntries
-(
-	std::vector<IOObject*>& target,
-	IORegistryEntry* e,
-	const char* plane,
-	bool children,
-	bool recursively
-)
+// Goes over the children, or the parents, of an entry: the entry itself isn't among them. Recursively it goes into each one before
+// the next, or the client does that itself, one step in or out at a time (IORegistryIteratorEnterEntry, ...ExitEntry).
+class IORegistryIterator : public IOIterator
 {
-	auto set = children ? e->getChildren(plane) : e->getParents(plane);
-
-	target.insert(target.end(), set.begin(), set.end());
-
-	if (recursively)
+public:
+	IORegistryIterator(IORegistryEntry* start, const char* plane, bool parents, bool recursively)
+		: IOIterator({}), m_start(start), m_plane(plane), m_parents(parents), m_recursively(recursively)
 	{
-		for (auto c : set)
-			addEntries(target, c, plane, children, true);
+		m_start->retain();
+		reset();
 	}
-}
 
-static mach_port_t ioRegistryCreateIterator
-(
-	IORegistryEntry* root,
-	io_name_t plane,
-	uint32_t options,
-	bool includeRoot,
-	bool children
-)
+	~IORegistryIterator() override
+	{
+		clear();
+		m_start->release();
+	}
+
+	void reset() override
+	{
+		clear();
+		m_start->retain();
+		m_levels.push_back({ m_start });
+	}
+
+	IOObject* next() override
+	{
+		IORegistryEntry* next = nextHere();
+		if (!m_recursively)
+			return next;
+		while (!next && exit())
+			next = nextHere();
+		if (next && m_done.insert(next->id()).second)
+			enter();
+		return next;
+	}
+
+	// What comes next are the children, or parents, of the last one
+	void enter()
+	{
+		IORegistryEntry* current = m_levels.back().current;
+		if (current)
+			current->retain();
+		m_levels.push_back({ current });
+	}
+
+	// ... and again what comes after it. False where it started
+	bool exit()
+	{
+		if (m_levels.size() == 1)
+			return false;
+		leave(m_levels.back());
+		m_levels.pop_back();
+		return true;
+	}
+
+private:
+	struct Level
+	{
+		IORegistryEntry* current;
+		bool begun = false;
+		std::vector<IORegistryEntry*> links; // (those still to come, the next one last)
+	};
+
+	IORegistryEntry* nextHere()
+	{
+		Level& level = m_levels.back();
+		if (!level.begun)
+		{
+			level.begun = true;
+			if (!level.current)
+				return nullptr;
+			auto links = m_parents ? level.current->getParents(m_plane.c_str()) : level.current->getChildren(m_plane.c_str());
+			level.links.assign(links.rbegin(), links.rend());
+			for (IORegistryEntry* link : level.links)
+				link->retain();
+		}
+		if (level.current)
+			level.current->release();
+		level.current = nullptr;
+		if (!level.links.empty())
+		{
+			level.current = level.links.back(); // (with the reference it had there)
+			level.links.pop_back();
+		}
+		return level.current;
+	}
+
+	void leave(Level& level)
+	{
+		for (IORegistryEntry* link : level.links)
+			link->release();
+		if (level.current)
+			level.current->release();
+	}
+
+	void clear()
+	{
+		for (Level& level : m_levels)
+			leave(level);
+		m_levels.clear();
+		m_done.clear();
+	}
+
+	IORegistryEntry* m_start;
+	std::string m_plane;
+	bool m_parents, m_recursively;
+	std::vector<Level> m_levels;
+	std::set<uint64_t> m_done; // (each is gone into once)
+};
+
+static mach_port_t ioRegistryCreateIterator(IORegistryEntry* start, const char* plane, uint32_t options)
 {
-	std::vector<IOObject*> objects;
-	if (includeRoot)
-		objects.push_back(root);
-
-	// Depth-First Search
-	addEntries(objects, root, plane, children, options & kIORegistryIterateRecursively);
-
-	IOIterator* i = new IOIterator(objects);
+	IORegistryIterator* i = new IORegistryIterator(start, plane, options & kIORegistryIterateParents, options & kIORegistryIterateRecursively);
 
 	i->releaseLater();
 	return i->port();
+}
+
+kern_return_t is_io_registry_iterator_enter_entry
+(
+	mach_port_t iterator
+)
+{
+	IORegistryIterator* i = dynamic_cast<IORegistryIterator*>(IOObject::lookup(iterator));
+	if (!i)
+		return kIOReturnBadArgument;
+	i->enter();
+	return kIOReturnSuccess;
+}
+
+kern_return_t is_io_registry_iterator_exit_entry
+(
+	mach_port_t iterator
+)
+{
+	IORegistryIterator* i = dynamic_cast<IORegistryIterator*>(IOObject::lookup(iterator));
+	if (!i)
+		return kIOReturnBadArgument;
+	return i->exit() ? kIOReturnSuccess : kIOReturnNoDevice;
 }
 
 kern_return_t is_io_registry_entry_create_iterator
@@ -287,7 +388,7 @@ kern_return_t is_io_registry_entry_create_iterator
 	if (!e)
 		return kIOReturnBadArgument;
 
-	*iterator = ioRegistryCreateIterator(e, plane, options, true, !(options & kIORegistryIterateParents));
+	*iterator = ioRegistryCreateIterator(e, plane, options);
 	return kIOReturnSuccess;
 }
 
@@ -299,7 +400,7 @@ kern_return_t is_io_registry_create_iterator
 	mach_port_t *iterator
 )
 {
-	*iterator = ioRegistryCreateIterator(IORegistryEntry::root(), plane, options, true, true);
+	*iterator = ioRegistryCreateIterator(IORegistryEntry::root(), plane, options);
 	return kIOReturnSuccess;
 }
 
@@ -316,7 +417,7 @@ kern_return_t is_io_registry_entry_get_child_iterator
 	if (!e)
 		return kIOReturnBadArgument;
 
-	*iterator = ioRegistryCreateIterator(e, plane, 0, false, true);
+	*iterator = ioRegistryCreateIterator(e, plane, 0);
 	return kIOReturnSuccess;
 }
 
@@ -333,7 +434,7 @@ kern_return_t is_io_registry_entry_get_parent_iterator
 	if (!e)
 		return kIOReturnBadArgument;
 
-	*iterator = ioRegistryCreateIterator(e, plane, 0, false, false);
+	*iterator = ioRegistryCreateIterator(e, plane, kIORegistryIterateParents);
 	return kIOReturnSuccess;
 }
 
@@ -618,23 +719,20 @@ kern_return_t is_io_registry_entry_in_plane
 	return kIOReturnSuccess;
 }
 
-// Finds 'key' on the entry or, with kIORegistryIterateRecursively, on the
-// first entry below it in 'plane' that has it.
-static id findProperty(IORegistryEntry* e, const char* plane, NSString* key, bool recursively)
+// Finds 'key' on the entry or, in a plane, on the first of those below it that has it, or above it (kIORegistryIterateParents):
+// how a disk's client finds what the disk image's driver says
+static id findProperty(IORegistryEntry* e, const char* plane, NSString* key, uint32_t options)
 {
 	id value = [e->getProperties() objectForKey: key];
 
-	if (value != nil || !recursively)
+	if (value != nil || !options || !plane[0])
 		return value;
 
-	for (IORegistryEntry* c : e->getChildren(plane))
-	{
-		value = findProperty(c, plane, key, true);
-		if (value != nil)
-			return value;
-	}
-
-	return nil;
+	IORegistryIterator* others = new IORegistryIterator(e, plane, options & kIORegistryIterateParents, options & kIORegistryIterateRecursively);
+	while (IOObject* other = value == nil ? others->next() : nullptr)
+		value = [static_cast<IORegistryEntry*>(other)->getProperties() objectForKey: key];
+	others->release();
+	return value;
 }
 
 kern_return_t is_io_registry_entry_get_property_bin
@@ -660,8 +758,7 @@ kern_return_t is_io_registry_entry_get_property_bin
 	if (!propName)
 		return kIOReturnBadArgument;
 
-	bool recursively = (options & kIORegistryIterateRecursively) && plane[0];
-	id value = findProperty(e, plane, propName, recursively);
+	id value = findProperty(e, plane, propName, options);
 
 	if (!value)
 		return kIOReturnNotFound;

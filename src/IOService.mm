@@ -24,6 +24,8 @@
 #include <cstring>
 #import <Foundation/NSArray.h>
 #import <Foundation/NSString.h>
+#import <Foundation/NSNumber.h>
+#include <IOKit/IOKitKeys.h>
 
 extern "C" {
 #include "iokitmigServer.h"
@@ -32,6 +34,17 @@ extern "C" {
 IOService::IOService()
 {
 
+}
+
+static bool hasParentMatching(IORegistryEntry* entry, NSDictionary* dict)
+{
+	for (IORegistryEntry* parent : entry->getParents(kIOServicePlane))
+	{
+		IOService* service = dynamic_cast<IOService*>(parent);
+		if ((service && service->matches(dict)) || hasParentMatching(parent, dict))
+			return true;
+	}
+	return false;
 }
 
 // https://unix.superglobalmegacorp.com/xnu/newsrc/iokit/KernelConfigTables.cpp.html
@@ -51,6 +64,28 @@ bool IOService::matches(NSDictionary* dict)
 		if ([key isEqualToString: @"IOProviderClass"])
 		{
 			if ([expectedValue isKindOfClass:[NSString class]] && !conformsTo([(NSString*) expectedValue UTF8String]))
+				return false;
+			continue;
+		}
+
+		// Properties the service has with these values, a service above this one that matches, this very entry
+		if ([key isEqualToString: @"IOPropertyMatch"] && [expectedValue isKindOfClass:[NSDictionary class]])
+		{
+			NSDictionary* properties = getProperties();
+			for (NSString* name in (NSDictionary*) expectedValue)
+				if (![properties[name] isEqual: ((NSDictionary*) expectedValue)[name]])
+					return false;
+			continue;
+		}
+		if ([key isEqualToString: @"IOParentMatch"] && [expectedValue isKindOfClass:[NSDictionary class]])
+		{
+			if (!hasParentMatching(this, (NSDictionary*) expectedValue))
+				return false;
+			continue;
+		}
+		if ([key isEqualToString: @"IORegistryEntryID"] && [expectedValue isKindOfClass:[NSNumber class]])
+		{
+			if ([(NSNumber*) expectedValue unsignedLongLongValue] != id())
 				return false;
 			continue;
 		}
@@ -143,18 +178,19 @@ kern_return_t is_io_service_open_extended
 	// ours once we return KERN_SUCCESS.
 	if (properties)
 		vm_deallocate(mach_task_self(), (vm_address_t) properties, propertiesCnt);
-	if (MACH_PORT_VALID(owningTask))
-		mach_port_deallocate(mach_task_self(), owningTask);
-
 	IOService* s = dynamic_cast<IOService*>(IOObject::lookup(service));
 	if (!s)
 	{
+		if (MACH_PORT_VALID(owningTask))
+			mach_port_deallocate(mach_task_self(), owningTask);
 		*result = kIOReturnBadArgument;
 		return KERN_SUCCESS;
 	}
 
 	IOUserClient* client = nullptr;
-	*result = s->newUserClient(connect_type, &client);
+	*result = s->newUserClientForTask(owningTask, connect_type, &client);
+	if (MACH_PORT_VALID(owningTask))
+		mach_port_deallocate(mach_task_self(), owningTask);
 	if (getenv("IOKITD_TRACE"))
 		fprintf(stderr, "iokitd: open %s type %u = 0x%x\n", s->className(), connect_type, *result);
 

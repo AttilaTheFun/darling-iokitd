@@ -1,6 +1,7 @@
 #ifndef IOKIT_IOREGISTRYENTRY_H
 #define IOKIT_IOREGISTRYENTRY_H
 #include "IOObject.h"
+#include <IOKit/IOReturn.h>
 #include <unordered_map>
 #include <string>
 #include <string_view>
@@ -15,6 +16,8 @@ public:
 	IORegistryEntry();
 	~IORegistryEntry();
 	virtual NSDictionary* getProperties();
+	// IORegistryEntrySetCFProperties(); false: the entry takes none
+	virtual bool setProperties(NSDictionary* properties, IOReturn* result) { return false; }
 
 	const char* className() const override;
 	bool conformsTo(const char* className) override;

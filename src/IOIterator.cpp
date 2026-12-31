@@ -26,7 +26,14 @@ extern "C" {
 IOIterator::IOIterator(const std::vector<IOObject*>& objects)
 : m_objects(objects)
 {
+	for (IOObject* object : m_objects)
+		object->retain();
+}
 
+IOIterator::~IOIterator()
+{
+	for (IOObject* object : m_objects)
+		object->release();
 }
 
 void IOIterator::reset()
@@ -41,6 +48,7 @@ const char* IOIterator::className() const
 
 void IOIterator::append(IOObject* object)
 {
+	object->retain();
 	m_objects.push_back(object);
 }
 
@@ -51,6 +59,7 @@ void IOIterator::remove(IOObject* object)
 		if (m_objects[i] == object)
 		{
 			m_objects.erase(m_objects.begin() + i);
+			object->release();
 			return;
 		}
 	}
@@ -61,6 +70,16 @@ IOObject* IOIterator::next()
 	if (m_pos >= m_objects.size())
 		return nullptr;
 	return m_objects[m_pos++];
+}
+
+IOObject* IOIterator::take()
+{
+	if (m_objects.empty())
+		return nullptr;
+	IOObject* object = m_objects.front();
+	m_objects.erase(m_objects.begin());
+	object->releaseLater(); // (the answer that hands it to the client is sent first)
+	return object;
 }
 
 kern_return_t is_io_iterator_next

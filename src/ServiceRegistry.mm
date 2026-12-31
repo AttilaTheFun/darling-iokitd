@@ -305,6 +305,54 @@ kern_return_t is_io_service_get_matching_service_bin
 	return kIOReturnSuccess;
 }
 
+kern_return_t is_io_service_match_property_table_bin
+(
+	mach_port_t service,
+	io_struct_inband_t matching,
+	mach_msg_type_number_t matchingCnt,
+	boolean_t *matches
+)
+{
+	*matches = false;
+
+	IOService* s = dynamic_cast<IOService*>(IOObject::lookup(service));
+	NSDictionary* criteria = s ? unserializeMatching(matching, matchingCnt) : nil;
+	if (!criteria)
+		return kIOReturnBadArgument;
+
+	*matches = s->matches(criteria);
+	if (getenv("IOKITD_TRACE"))
+		fprintf(stderr, "iokitd: does %s match %s: %d\n", s->className(), (const char*) [(NSString*) [criteria description] UTF8String], *matches);
+	CFRelease(criteria);
+	return kIOReturnSuccess;
+}
+
+kern_return_t is_io_registry_entry_set_properties
+(
+	mach_port_t registry_entry,
+	io_buf_ptr_t properties,
+	mach_msg_type_number_t propertiesCnt,
+	kern_return_t *result
+)
+{
+	*result = kIOReturnUnsupported;
+
+	IORegistryEntry* e = dynamic_cast<IORegistryEntry*>(IOObject::lookup(registry_entry));
+	if (!e)
+		return kIOReturnBadArgument;
+
+	NSDictionary* dict = unserializeMatchingOutOfLine(properties, propertiesCnt);
+	if (getenv("IOKITD_TRACE"))
+		fprintf(stderr, "iokitd: %s gets the properties %s\n", e->className(), dict ? (const char*) [(NSString*) [dict description] UTF8String] : "(unreadable)");
+	bool taken = dict && e->setProperties(dict, result);
+	if (dict)
+		CFRelease(dict);
+	if (!taken)
+		return KERN_NOT_SUPPORTED;
+	releaseOutOfLine(properties, propertiesCnt);
+	return KERN_SUCCESS;
+}
+
 // Takes over the criteria (on success) and the wake port right (on success).
 static kern_return_t addServiceNotification
 (

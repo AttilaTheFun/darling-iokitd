@@ -47,6 +47,8 @@ public:
 	~IOServiceNotification();
 
 	const char* className() const override;
+	// (each service is told once)
+	IOObject* next() override { return take(); }
 
 	Kind kind() const { return m_kind; }
 	NSDictionary* matching() const { return m_matching; }

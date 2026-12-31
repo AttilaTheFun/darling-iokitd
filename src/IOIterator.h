@@ -22,21 +22,26 @@
 #include "IOObject.h"
 #include <vector>
 
+// It holds its objects: a disk that went away is still there for whoever is told that it did
 class IOIterator : public IOObject
 {
 public:
 	IOIterator(const std::vector<IOObject*>& objects);
+	~IOIterator() override;
 
 	const char* className() const override;
 
-	void reset();
-	IOObject* next();
+	virtual void reset();
+	virtual IOObject* next();
 
 	// Adds an object the client has not seen yet. Objects already returned
 	// by next() stay behind the iteration position.
 	void append(IOObject* object);
 	// Drops an object that was not returned yet; it is gone before the client asks.
 	void remove(IOObject* object);
+protected:
+	// The next one, which the iterator then holds no longer
+	IOObject* take();
 private:
 	std::vector<IOObject*> m_objects;
 	int m_pos = 0;

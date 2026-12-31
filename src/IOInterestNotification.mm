@@ -61,12 +61,15 @@ IOInterestNotification::IOInterestNotification(IOService* service, const char* i
 {
 	std::memset(m_reference, 0, sizeof(m_reference));
 	std::memcpy(m_reference, reference, m_referenceSize);
+	// (a service may go away before whoever watches it lets go)
+	m_service->retain();
 	m_service->addInterest(this);
 }
 
 IOInterestNotification::~IOInterestNotification()
 {
 	m_service->removeInterest(this);
+	m_service->release();
 	if (MACH_PORT_VALID(m_wakePort))
 		mach_port_deallocate(mach_task_self(), m_wakePort);
 }

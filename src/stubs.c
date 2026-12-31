@@ -15,24 +15,6 @@ kern_return_t is_io_registry_entry_get_property
     return KERN_NOT_SUPPORTED;
 }
 
-kern_return_t is_io_registry_iterator_enter_entry
-(
-	mach_port_t iterator
-)
-{
-    STUB();
-    return KERN_NOT_SUPPORTED;
-}
-
-kern_return_t is_io_registry_iterator_exit_entry
-(
-	mach_port_t iterator
-)
-{
-    STUB();
-    return KERN_NOT_SUPPORTED;
-}
-
 kern_return_t unused_is_io_connect_get_service
 (
 	mach_port_t connection,
@@ -82,18 +64,6 @@ kern_return_t is_io_connect_add_client
 kern_return_t is_io_connect_set_properties
 (
 	mach_port_t connection,
-	io_buf_ptr_t properties,
-	mach_msg_type_number_t propertiesCnt,
-	kern_return_t *result
-)
-{
-    STUB();
-    return KERN_NOT_SUPPORTED;
-}
-
-kern_return_t is_io_registry_entry_set_properties
-(
-	mach_port_t registry_entry,
 	io_buf_ptr_t properties,
 	mach_msg_type_number_t propertiesCnt,
 	kern_return_t *result
@@ -510,19 +480,6 @@ kern_return_t is_io_service_set_authorization_id
 (
 	mach_port_t service,
 	uint64_t authorization_id
-)
-{
-    STUB();
-    return KERN_NOT_SUPPORTED;
-}
-
-
-kern_return_t is_io_service_match_property_table_bin
-(
-	mach_port_t service,
-	io_struct_inband_t matching,
-	mach_msg_type_number_t matchingCnt,
-	boolean_t *matches
 )
 {
     STUB();

@@ -3610,6 +3610,7 @@ static void initEventGlobals(void* memory, size_t size)
 }
 
 void registerDiskImages(ServiceRegistry* registry, IORegistryEntry* resources);
+void registerKeyStore(ServiceRegistry* registry, IORegistryEntry* resources);
 
 void registerAppleServices(ServiceRegistry* registry)
 {
@@ -3643,6 +3644,7 @@ void registerAppleServices(ServiceRegistry* registry)
 	registry->registerService(hidSystem);
 	hidSystem->registerInPlane(kIOServicePlane, "IOHIDSystem", resources);
 	registerDiskImages(registry, resources);
+	registerKeyStore(registry, resources);
 
 	// The device tree of a virtual Mac, as far as WindowServer reads it when it starts (IODeviceTree:/product,
 	// /arm-io and its children): the values a VirtualMac2,1 has. Device-tree values are bytes; a string carries

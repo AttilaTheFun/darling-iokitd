@@ -45,8 +45,8 @@ static void hashOf(uint8_t type, const uint8_t* data, uint32_t length, uint8_t h
 }
 
 // The property list in the file's signature. The file may be anybody's, and written to while the program runs: every length is
-// checked, and the list counts only when the code directory has the hash it had as the program started (asStarted; nullptr: one of
-// Darling's own programs, of which none was said) and gives the list's own hash. It is all of one reading of the file.
+// checked, and the list counts only when the code directory has the hash it had as the program started (asStarted) and gives the
+// list's own hash. It is all of one reading of the file.
 static std::vector<uint8_t> entitlementsOf(int fd, const uint8_t* asStarted)
 {
 	static const uint32_t Most = 1 << 20, MostOfSignature = 0x1100000;
@@ -88,21 +88,18 @@ static std::vector<uint8_t> entitlementsOf(int fd, const uint8_t* asStarted)
 	}
 	if (!list || big(list + 4) <= 8 || big(list + 4) > Most)
 		return none;
-	if (asStarted)
-	{
-		if (!directory || big(directory + 4) < 44)
-			return none;
-		uint8_t hash[32] = { 0 };
-		hashOf(directory[37], directory, big(directory + 4), hash);
-		if (memcmp(hash, asStarted, sizeof(hash)) != 0)
-			return none;
-		const uint32_t hashes = big(directory + 16), each = directory[36];
-		if (each < 20 || each > 32 || big(directory + 24) < 5 || hashes < 44 + 5 * each || hashes > big(directory + 4))
-			return none;
-		hashOf(directory[37], list, big(list + 4), hash);
-		if (memcmp(hash, directory + hashes - 5 * each, each) != 0)
-			return none;
-	}
+	if (!directory || big(directory + 4) < 44)
+		return none;
+	uint8_t hash[32] = { 0 };
+	hashOf(directory[37], directory, big(directory + 4), hash);
+	if (memcmp(hash, asStarted, sizeof(hash)) != 0)
+		return none;
+	const uint32_t hashes = big(directory + 16), each = directory[36];
+	if (each < 20 || each > 32 || big(directory + 24) < 5 || hashes < 44 + 5 * each || hashes > big(directory + 4))
+		return none;
+	hashOf(directory[37], list, big(list + 4), hash);
+	if (memcmp(hash, directory + hashes - 5 * each, each) != 0)
+		return none;
 	return std::vector<uint8_t>(list + 8, list + big(list + 4));
 }
 
@@ -113,7 +110,9 @@ bool callerIsEntitled(const char* name)
 	const int fd = __darling_program_open_as_started(g_iokitCurrentCallerPID, hash, &said);
 	if (fd < 0)
 		return false;
-	const std::vector<uint8_t> list = entitlementsOf(fd, said ? hash : nullptr);
+	// (a program whose loader said no file has none. The hash is zeros, which no directory has, for a program without a signature
+	// and for one whose file was opened for writing since it started)
+	const std::vector<uint8_t> list = said ? entitlementsOf(fd, hash) : std::vector<uint8_t>();
 	close(fd);
 	if (list.empty())
 		return false;

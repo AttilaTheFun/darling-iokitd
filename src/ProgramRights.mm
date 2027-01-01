@@ -3,13 +3,14 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #import <Foundation/Foundation.h>
 
 extern pid_t g_iokitCurrentCallerPID;
-extern "C" int __darling_program_open(int pid); // libsystem_kernel
+extern "C" int __darling_program_open_as_started(int pid, uint8_t hash[32], bool* said); // libsystem_kernel
 
 static uint32_t big(const uint8_t* p) { return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3]; }
 static uint32_t little(const uint8_t* p) { return (uint32_t) p[3] << 24 | (uint32_t) p[2] << 16 | (uint32_t) p[1] << 8 | p[0]; }
@@ -34,10 +35,21 @@ static uint64_t partThatRuns(int fd)
 	return base;
 }
 
-// The property list in the file's signature. The file may be anybody's: every length is checked, and none is taken beyond 1 MB.
-static std::vector<uint8_t> entitlementsOf(int fd)
+// The hash of a code directory, or of what it signs (type: as it says at byte 37)
+static void hashOf(uint8_t type, const uint8_t* data, uint32_t length, uint8_t hash[32])
 {
-	static const uint32_t Most = 1 << 20;
+	if (type == 1)
+		CC_SHA1(data, length, hash);
+	else
+		CC_SHA256(data, length, hash);
+}
+
+// The property list in the file's signature. The file may be anybody's, and written to while the program runs: every length is
+// checked, and the list counts only when the code directory has the hash it had as the program started (asStarted; nullptr: one of
+// Darling's own programs, of which none was said) and gives the list's own hash. It is all of one reading of the file.
+static std::vector<uint8_t> entitlementsOf(int fd, const uint8_t* asStarted)
+{
+	static const uint32_t Most = 1 << 20, MostOfSignature = 0x1100000;
 	std::vector<uint8_t> none;
 	const uint64_t base = partThatRuns(fd);
 	uint8_t header[32];
@@ -56,26 +68,52 @@ static std::vector<uint8_t> entitlementsOf(int fd)
 			return none;
 		at += size;
 	}
-	uint8_t super[12], index[8], blob[8];
-	if (!signature || !readAt(fd, signature, super, sizeof(super)) || big(super) != 0xfade0cc0)
+	uint8_t head[8];
+	if (!signature || !readAt(fd, signature, head, sizeof(head)) || big(head) != 0xfade0cc0 || big(head + 4) < 12 || big(head + 4) > MostOfSignature)
 		return none;
-	for (uint32_t i = 0; i < big(super + 8) && i < 64 && readAt(fd, signature + 12 + 8 * i, index, sizeof(index)); i++)
+	std::vector<uint8_t> whole(big(head + 4));
+	if (!readAt(fd, signature, whole.data(), whole.size()))
+		return none;
+	const uint8_t* directory = nullptr;
+	const uint8_t* list = nullptr;
+	for (uint64_t i = 0; i < big(&whole[8]) && i < 32 && 12 + 8 * (i + 1) <= whole.size(); i++)
 	{
-		const uint64_t at = signature + big(index + 4);
-		if (big(index) != 5 || !readAt(fd, at, blob, sizeof(blob)) || big(blob) != 0xfade7171 || big(blob + 4) <= 8 || big(blob + 4) > Most)
+		const uint64_t at = big(&whole[12 + 8 * i + 4]);
+		if (at + 8 > whole.size() || big(&whole[at + 4]) < 8 || at + big(&whole[at + 4]) > whole.size())
 			continue;
-		std::vector<uint8_t> list(big(blob + 4) - 8);
-		return readAt(fd, at + 8, list.data(), list.size()) ? list : none;
+		if (!directory && big(&whole[at]) == 0xfade0c02)
+			directory = &whole[at];
+		if (!list && big(&whole[at]) == 0xfade7171)
+			list = &whole[at];
 	}
-	return none;
+	if (!list || big(list + 4) <= 8 || big(list + 4) > Most)
+		return none;
+	if (asStarted)
+	{
+		if (!directory || big(directory + 4) < 44)
+			return none;
+		uint8_t hash[32] = { 0 };
+		hashOf(directory[37], directory, big(directory + 4), hash);
+		if (memcmp(hash, asStarted, sizeof(hash)) != 0)
+			return none;
+		const uint32_t hashes = big(directory + 16), each = directory[36];
+		if (each < 20 || each > 32 || big(directory + 24) < 5 || hashes < 44 + 5 * each || hashes > big(directory + 4))
+			return none;
+		hashOf(directory[37], list, big(list + 4), hash);
+		if (memcmp(hash, directory + hashes - 5 * each, each) != 0)
+			return none;
+	}
+	return std::vector<uint8_t>(list + 8, list + big(list + 4));
 }
 
 bool callerIsEntitled(const char* name)
 {
-	const int fd = __darling_program_open(g_iokitCurrentCallerPID);
+	uint8_t hash[32] = { 0 };
+	bool said = false;
+	const int fd = __darling_program_open_as_started(g_iokitCurrentCallerPID, hash, &said);
 	if (fd < 0)
 		return false;
-	const std::vector<uint8_t> list = entitlementsOf(fd);
+	const std::vector<uint8_t> list = entitlementsOf(fd, said ? hash : nullptr);
 	close(fd);
 	if (list.empty())
 		return false;
